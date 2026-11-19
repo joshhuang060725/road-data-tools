@@ -1,0 +1,21 @@
+# 環境與暫存
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+*.log
+
+# 打包檔
+dist/
+
+# 模型權重（不公開；放置方式見 README）
+road_data_pipeline/models/
+
+# 實車資料與校正（含真實道路影像，不公開）
+road_data_pipeline/previews/
+road_data_pipeline/smoke/
+road_data_pipeline/adapter/
+road_data_pipeline/calibration/
+
+# 其他實驗（不屬於標註工具）
+qcnet_coord_trial/

@@ -1,0 +1,105 @@
+# 交接說明：Road Data Studio（road_data_viewer）
+
+操作說明見 [README.md](README.md)，整體流程見上層的 [../HANDOFF.md](../HANDOFF.md)。這份文件寫給要**修改程式**的人。
+
+## 檔案
+
+| 檔案 | 內容 |
+|---|---|
+| `run_viewer.py`（約 2100 行） | HTTP 服務器（`ThreadingHTTPServer`，只用標準庫）、標籤讀寫、匯出、軌跡操作、自動標註工作佇列、推論 worker 管理 |
+| `index.html`（約 1400 行） | 整個前端：HTML + CSS + JavaScript 都在同一個檔，沒有建置步驟、沒有外部套件 |
+| `start_mac.command` / `start_windows.bat` | 啟動器（預設資料路徑寫死在裡面） |
+| `README.md` | 使用者說明（功能、快捷鍵、資料儲存位置） |
+
+## 後端 `run_viewer.py`
+
+主要結構：
+
+- `RelabelWorker`：以子行程啟動 `../road_data_pipeline/relabel_worker.py`（JSON lines 協定），供「重新自動標註」「剛體補點」「剛體模板疊圖」「結構套用」使用。Python 依序找：`--relabel-python` → `ROAD_RELABEL_PYTHON` → `road_data_pipeline/.venv` → `D:\SummerLab\.venv-cuda` → 目前的 Python。
+- `AutoLabelJobs`：任務頁「自動標註」，在背景跑 `road_data_pipeline/run_pipeline.py`，解析 `@@progress` 行。`PIPELINE_STAGES` 必須與 `run_pipeline.py` 的 `STAGES` 一致。
+- `DatasetExport`：匯出訓練資料集（YOLO images/labels）。
+- `Viewer`：資料存取的核心，包括 packages、frames、`current_rows`／`current_objects`（套用 web_edits）、`save_frame`，以及軌跡相關：
+  - `tracks`：讀 `tracks/` 並套用 `_track_overrides` 拆分
+  - `frame_track_ids`
+  - `track_op`：delete / class / flip / majority / reverse / rigid / transfer / split，範圍為 all / forward / backward / range
+  - `lane_track`：每次追一段（最多 60 幀），把目標幀的同軌跡線、其他車道線、是否已修正交給 worker 的 `track_lane`
+  - `lane_apply`：一次寫入多幀追蹤結果；沒有 ID 的線會配新的車道線軌跡 ID（`new_track_id(lane=True)`，記在 `_track_overrides` 的 extra）。復原記錄會連 extra 一起還原（undo 項目的 `extras`）
+  - `frame_extras`：`save_frame` 與 `lane_apply` 共用的「哪些物件需要 extra 才能保住 ID」計算
+  - `push_track_undo` / `track_undo`
+  - `export_yolo` / `export_coco`
+- 模組函式：
+  - `serialize_labels`：驗證並序列化，點的範圍是 `PT_MIN..PT_MAX` = −0.5..1.5
+  - `output_row`：輸出時把影像外的點夾回邊界，並設 v=1
+  - `flip_object`、`clip_box`
+
+API（`make_handler`）：
+
+| 方法 | 路徑 |
+|---|---|
+| GET | `/api/meta`（含相機參數；每包 `keyframes` 數）、`/api/frames`（每幀 `key`＝關鍵幀原因或空字串，讀 `pose_dataset/keyframes/`）、`/api/frame`（含俯仰 `pitch`）、`/api/image`、`/api/export`（`exclude=5` 排除機車）、`/api/review`、`/api/fs`、`/api/track-report`、`/api/track-gaps`、`/api/track-undo`、`/api/relabel/status`、`/api/autolabel`、`/api/autolabel/source`、`/api/export-dataset` |
+| POST | `/api/save-frame`、`/api/track-op`（可 `dry_run`）、`/api/track-undo`、`/api/lane-track`、`/api/lane-apply`、`/api/complete-car`（`fit_only` 只回模板）、`/api/relabel`、`/api/relabel/start`、`/api/relabel/stop`、`/api/autolabel/jobs`、`/api/autolabel/cancel`、`/api/export-dataset`、`/api/job`、`/api/review` |
+
+寫入位置（全部在資料根目錄 `<root>/web_edits/` 下，原始 labels 永不修改）：
+
+```text
+web_edits/<split>/<package>/<stem>.txt      修改過的幀（56 欄，點可在 -0.5..1.5）
+web_edits/_track_overrides/<package>.json   軌跡拆分 + 手動加入框的軌跡 ID（extra）
+web_edits/_track_undo/<package>.json        軌跡操作復原堆疊（每包最近 20 步）
+web_edits/_review/<package>.json            審核狀態與問題標記
+web_edits/_jobs.json                        任務狀態
+```
+
+所有寫入都用 `atomic_write`（暫存檔 + rename）。
+
+## 前端 `index.html`
+
+JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，主要區段：
+
+| 區段 | 重點 |
+|---|---|
+| constants / state | `CLS`（類別定義）、`KP`（點名稱）、全域狀態 `S`（`S.cur` 目前幀、`S.sel` 選取、`S.tool`、`S.drag`、`S.draw`、`S.undo`） |
+| camera model | `camFor` / `camProject` / `camRay` / `camGround`，移植自 `camera_model.py`，兩邊要同步 |
+| drawing | `draw()`：依序畫影像、物件、`drawGround`、`drawGhost`、`drawBez`、重新標註候選、問題標記 |
+| canvas interaction | pointerdown / move / up / dblclick 的工具分派（select、draw、pen、issue、relabel）；拖曳種類記在 `S.drag.kind` |
+| 車道線畫筆／鋼筆 | `penCurve`、`finishPen`（手繪），以及 `bezFit`、`bezSync`、`applyBez`、`bezHit`、`bezDrag`、`bezInsert`、`bezDelete`、`drawBez`（錨點曲線） |
+| track IDs / track checks | `trackOp`、`trackRun`、`askRange`、`trackUndo` |
+| lane tracking | `runLaneTrack`（分段呼叫 `/api/lane-track`，可停止）、`acceptLaneTrack`（全部／到此幀）、`laneStrip`、`renderLaneGuide`、`drawLanePreview`；狀態在 `S.laneGuide` |
+| left aux panel | `renderAux()`：左側「輔助」面板的所有開關與按鈕 |
+| car rigid-structure completion | `rigidComplete`、`jsGeometryFill`（沒有 worker 時的網頁端逐層幾何） |
+| save / restore | `saveFrame`：連同每個物件的軌跡 ID（`tids`）一起送出 |
+
+慣例：
+
+- 程式碼刻意寫得很密，多為一行一個函式，修改時沿用既有寫法。
+- 座標：物件存正規化座標（0–1）；畫布用 `toC(nx, ny)` 轉換；`evPos(e)` 回傳 `{cx, cy, nx, ny}`；鋼筆內部用影像像素。
+- 編輯物件前先 `pushUndo()`，改完呼叫 `markDirty()` 或 `refresh()`。
+- 機車（類別 5）的顯示都經過 `shownClasses()` / `visCls()` 過濾。
+
+## 修改後如何生效
+
+- 只改 `index.html`：重新整理網頁即可（每次請求都從磁碟讀，`Cache-Control: no-store`）。
+- 改 `run_viewer.py` 或 pipeline 的 Python：要重啟服務器（推論 worker 也會跟著重啟）。
+
+## 安全測試（不動正式資料）
+
+```bash
+mkdir -p /tmp/rds_test/web_edits
+ln -s /Volumes/Josh_T7/Datalist/dataset1116_finish/pose_dataset /tmp/rds_test/pose_dataset
+python3 run_viewer.py --root /tmp/rds_test --port 8767 --no-relabel
+# 測完：rm /tmp/rds_test/pose_dataset && rm -rf /tmp/rds_test
+```
+
+`pose_dataset` 只會被讀取，所有修改都寫進測試用的 `web_edits`。如果要測推論功能，拿掉 `--no-relabel` 即可（需要 pipeline 的 venv）。
+
+前端沒有自動化測試，本輪的驗證方式：
+
+- 在瀏覽器 console 直接呼叫內部函式（例如 `bezSync()`、`goFile(...)`、`trackOp(...)`）。
+- 用 `PointerEvent` 模擬拖曳。
+- 後端用 Python 直接建立 `Viewer(Path(root))` 呼叫方法。
+
+## 地雷
+
+- `output_row` 在 `run_viewer.py` 與 `road_data_pipeline/label_store.py` 各有一份，規則要一致。
+- `frames` API 的 `classes` 是**各類別的數量陣列**（索引＝類別），不是物件類別清單。
+- 軌跡 ID 不寫在標籤裡：原始列用 `tracks/` 的順序對應；web_edits 改過的幀依框位置（IoU ≥ 0.5）對回原始列，手動新增的框靠 `_track_overrides` 的 `extra`。
+- 車道線點一律夾在影像內（0–1）；其他類別的點可到 −0.5..1.5。
