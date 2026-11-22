@@ -166,6 +166,7 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
 .kp:hover{border-color:#34506d}
 .kp.sel{border-color:var(--cyan);background:#16304a}
 .kp.arm{border-color:var(--orange);background:#3a2a12}
+.sug{color:#ffd36b;margin-top:4px}.sug.bad{color:#ff7b7b}
 .kp .v{width:9px;height:9px;border-radius:50%;border:1.5px solid #7d8fa5;flex:none}
 .kp .v.v2{background:var(--lime);border-color:var(--lime)}
 .kp .v.v1{background:transparent;border-color:var(--orange)}
@@ -439,6 +440,7 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
         <kbd>S</kbd><span>逐點模式略過目前點</span>
         <kbd>Shift+點擊</kbd><span>放置為遮擋點</span>
         <kbd>Q</kbd><span>切換選取點 可見/遮擋</span>
+        <kbd>E</kbd><span>採用同層第 4 個角的參考位置</span>
         <kbd>M</kbd><span>選取物件左右翻轉</span>
         <kbd>G</kbd><span>地面距離格線（單應性輔助）</span>
         <kbd>K</kbd><span>只看關鍵幀／顯示全部影格</span>
@@ -644,6 +646,7 @@ function draw(){
     if(oi===S.sel&&!S.multi.size&&!o._locked){for(const h of handles(o)){ctx.fillStyle='#fff';ctx.strokeStyle=c.color;ctx.lineWidth=1.5*d;ctx.fillRect(h.x-4*d,h.y-4*d,8*d,8*d);ctx.strokeRect(h.x-4*d,h.y-4*d,8*d,8*d)}}
   }
   drawGhost();
+  drawSuggest();
   drawBez();
   drawRelabel();
   drawFollow();
@@ -1080,12 +1083,14 @@ function renderObjects(){const box=$('#objList'),c=S.cur;$('#objCount').textCont
   const o=selObj(),det=$('#objDetail');if(!o){det.innerHTML='';return}
   const k=CLS[o.class_id];
   det.innerHTML=`<div class="detail"><div class="row"><b>#${S.sel+1}</b><select id="detClass">${clsOptions(o.class_id)}</select><div class="spacer"></div>${k.n?'<button id="detFit" title="依可見點位重算外框">框貼合點</button>':''}</div>
-  <div class="row">${k.place?'<button id="detSeq" title="依序補齊尚未標註的點">補齊缺點</button>':''}${CARLIKE(o.class_id)?'<button id="detRigid" title="補不可視的角（標為遮擋）：已標 5 個角以上且分佈 2 層時擬合學到的剛體模板；擬合不佳或不足時，某一面已標 3 個角則依地面單應性／垂直高度／平行四邊形補第 4 個">剛體補點</button>':''}<button id="detFlip" title="左右翻轉（M）">⇋ 翻轉</button><button id="detCopy">複製</button><button id="detProp" title="傳播到後續影格（Ctrl/⌘+B）">傳播→</button></div>
+  <div class="row">${k.place?'<button id="detSeq" title="依序補齊尚未標註的點">補齊缺點</button>':''}${CARLIKE(o.class_id)?'<button id="detRigid" title="補不可視的角（標為遮擋）：已標 5 個角以上且分佈 2 層時擬合學到的剛體模板；擬合不佳或不足時，某一面已標 3 個角則依地面單應性／垂直高度／平行四邊形補第 4 個">剛體補點</button>':''}<button id="detFlip" title="左右翻轉（M）">⇋ 翻轉</button><button id="detCopy">複製</button><button id="detProp" title="傳播到後續影格（Ctrl/⌘+B）">傳播→</button>${k.n?'<button id="detClear" title="清除這個物件的所有點位（保留外框；Ctrl/⌘+Z 可復原）">清除點位</button>':''}</div>
+  ${CARLIKE(o.class_id)?(()=>{const ss=cornerSuggests(o);return ss.length?`<div class="row">${ss.some(s=>s.n)?'<button id="detSug" title="採用由同一層另外 3 個角依透視推算的位置（E），標為可見">◎ 採用參考位置（E）</button>':''}</div>${sugNote(o)}`:''})():''}
   ${k.n?`<div class="kps">${KP[o.class_id].map((name,i)=>{const p=o.points[i],auto=CARLIKE(o.class_id)&&i>=12,arm=S.draw?.kind==='seq'&&S.draw.oi===S.sel&&S.draw.slot===i;return `<div class="kp ${auto?'auto':''} ${i===S.selPt?'sel':''} ${arm?'arm':''}" data-k="${i}" title="${auto?'自動由底部角點計算':'點擊後在影像上放置；右鍵切換可見/遮擋/移除'}"><span class="i">${i}</span><span class="v ${p[2]>0?'v'+p[2]:''}"></span>${esc(name)}${p[2]>0&&!inImg(p)?' <span class="muted" title="輸出時夾到影像邊緣並標為遮擋">（圖外）</span>':''}${faded(o,i)?' <span class="muted">（虛化）</span>':''}</div>`}).join('')}</div><div class="muted" style="font-size:11px;margin-top:6px">● 可見　○ 遮擋　空心灰＝未標。點擊點位名稱後在影像上點擊即可放置／重設。</div>`:''}</div>`;
   $('#detClass').onchange=e=>setClass(o,+e.target.value);
   $('#detFit')?.addEventListener('click',()=>{pushUndo();if(fitBox(o))markDirty();else{S.undo.pop();toast('沒有可見點位')}});
   $('#detSeq')?.addEventListener('click',()=>{const lim=k.place;let s=0;while(s<lim&&o.points[s][2]>0)s++;if(s>=lim){toast('所有點位已標註');return}S.draw={kind:'seq',oi:S.sel,slot:s,fillEmpty:true};refresh()});
   $('#detCopy').onclick=copyObj;$('#detFlip').disabled=!canFlip(o);$('#detFlip').onclick=flipSel;$('#detRigid')?.addEventListener('click',()=>rigidComplete(o));$('#detProp').onclick=propagate;
+  $('#detClear')?.addEventListener('click',()=>clearPoints(o));$('#detSug')?.addEventListener('click',acceptSuggest);
   $$('#objDetail .kp').forEach(el=>{const i=+el.dataset.k;if(CARLIKE(o.class_id)&&i>=12)return;
     el.onclick=()=>armPoint(S.sel,i);
     el.oncontextmenu=e=>{e.preventDefault();const p=o.points[i];pushUndo();if(p[2]===2)p[2]=1;else if(p[2]===1){o.points[i]=[0,0,0];carMid(o)}else{S.undo.pop();armPoint(S.sel,i);return}markDirty()}});
@@ -1692,16 +1697,88 @@ function jsGeometryFill(points,cam){const W=cam.W,H=cam.H,pts=points.map(p=>[...
     const hm=hs.length%2?hs[(hs.length-1)/2]:(hs[hs.length/2-1]+hs[hs.length/2])/2;for(const i of F)if(!known[L[i]]&&ground[i])put(L[i],camProject(cam,[ground[i][0],hm,ground[i][1]]),'vertical_height')}
   for(const L of CAR_LAYERS){const have=F.filter(i=>known[L[i]]);if(have.length!==3)continue;const m=F.find(i=>!have.includes(i)),[a,c]=F.filter(i=>i!==m&&i!==DIAG[m]);put(L[m],[px[L[a]][0]+px[L[c]][0]-px[L[DIAG[m]]][0],px[L[a]][1]+px[L[c]][1]-px[L[DIAG[m]]][1]],'parallelogram')}
   for(const k in filled)pts[k]=[px[k][0]/W,px[k][1]/H,1];return {points:pts,filled,calibrated:true}}
+/* Any layer (bottom / middle / top) with 3 of its 4 corners labelled -> suggested 4th corner. Each layer is a
+   horizontal rectangle: the 3 corners are lifted through the camera model (height, pitch, distortion) onto a
+   horizontal plane at the layer's height, a rectangle (x, z, yaw, length, width) is fitted by its pixel
+   reprojection error (+ a size prior), and the 4th corner is projected back, so near/far perspective comes from
+   the camera, not from the image. For middle/top the plane height only sets the scale (projections through the
+   camera centre do not change), so a rough height is enough; it is measured from bottom corners when possible. */
+const RECT_PRIOR={0:{W:1.8,Ws:.12,L:4.4,Ls:1.2},4:{W:2.4,Ws:.25,L:8,Ls:4}},LAYER_H={0:[null,.75,1.45],4:[null,1.3,2.9]},SLOT_SE=[[1,1],[-1,1],[1,-1],[-1,-1]],LAYER_NAME=['底層','中層','頂層'];
+function liftTo(cam,p,h){const r=camRay(cam,p);if(Math.abs(r[1])<1e-9)return null;const t=(cam.h-h)/r[1];if(t<=0)return null;const z=r[2]*t;return z>.3?[r[0]*t,z]:null}
+function rectCorners(cam,v,mir,h){const [x,z,yaw,L,Wd]=v,c=Math.cos(yaw),s=Math.sin(yaw);return SLOT_SE.map(([sd,e])=>{const lx=mir*sd*Wd/2,lz=e*L/2;return camProject(cam,[x+lx*c+lz*s,h,z-lx*s+lz*c])})}
+function solve5(A,b){const n=b.length,M=A.map((r,i)=>[...r,b[i]]);for(let i=0;i<n;i++){let p=i;for(let r=i+1;r<n;r++)if(Math.abs(M[r][i])>Math.abs(M[p][i]))p=r;[M[i],M[p]]=[M[p],M[i]];if(Math.abs(M[i][i])<1e-12)return null;
+  for(let r=0;r<n;r++){if(r===i)continue;const f=M[r][i]/M[i][i];for(let c=i;c<=n;c++)M[r][c]-=f*M[i][c]}}return M.map((r,i)=>r[n]/r[i])}
+/* px: 4 image points of one layer (local slots 0..3), known: 4 bools (3 or 4 true), h: plane height (m), pr: size prior,
+   yp: optional heading prior {yaw, s} from another layer of the same car (heading does not depend on the plane height) */
+const angDiff=a=>Math.atan2(Math.sin(a),Math.cos(a));
+function rectFit(cam,px,known,h,pr,yp){const sig=3*cam.W/1280,ks=[0,1,2,3].filter(k=>known[k]);if(ks.length<3)return null;
+  const g={};for(const k of ks){const q=liftTo(cam,px[k],h);if(!q)return null;g[k]=q}
+  const m=ks.length===3?[0,1,2,3].find(k=>!known[k]):-1,d=m<0?0:DIAG[m],a=d^1,c=d^2,ctr=[(g[a][0]+g[c][0])/2,(g[a][1]+g[c][1])/2],f=d<2?[g[d][0]-g[c][0],g[d][1]-g[c][1]]:[g[c][0]-g[d][0],g[c][1]-g[d][1]];
+  const init=[ctr[0],ctr[1],Math.atan2(f[0],f[1]),Math.max(.5,Math.hypot(...f)),Math.max(.5,Math.hypot(g[d][0]-g[a][0],g[d][1]-g[a][1]))];
+  const res=(v,mir)=>{const P=rectCorners(cam,v,mir,h),r=[];for(const k of ks){const p=P[k];if(!p)return null;r.push((p[0]-px[k][0])/sig,(p[1]-px[k][1])/sig)}r.push((v[4]-pr.W)/pr.Ws,(v[3]-pr.L)/pr.Ls);if(yp)r.push(angDiff(v[2]-yp.yaw)/yp.s);return r};
+  const sq=r=>r.reduce((s,x)=>s+x*x,0);let best=null;
+  for(const mir of [1,-1]){let v=[...init],r=res(v,mir);if(!r)continue;let cost=sq(r),lam=1e-3;const H=[1e-3,1e-3,1e-4,1e-3,1e-3];
+    for(let it=0;it<40;it++){const J=H.map((hh,j)=>{const w=[...v];w[j]+=hh;const rr=res(w,mir);return rr?rr.map((x,i)=>(x-r[i])/hh):null});if(J.some(x=>!x))break;
+      const A=[0,1,2,3,4].map(i=>[0,1,2,3,4].map(j=>J[i].reduce((s,x,n)=>s+x*J[j][n],0)+(i===j?lam*(1+J[i].reduce((s,x)=>s+x*x,0)):0))),gv=[0,1,2,3,4].map(i=>J[i].reduce((s,x,n)=>s+x*r[n],0)),st=solve5(A,gv);if(!st)break;
+      const w=v.map((x,i)=>x-st[i]);w[3]=Math.max(.3,w[3]);w[4]=Math.max(.3,w[4]);const r2=res(w,mir),c2=r2?sq(r2):Infinity;
+      if(c2<cost){v=w;r=r2;const done=cost-c2<1e-9;cost=c2;lam/=3;if(done)break}else{lam*=4;if(lam>1e8)break}}
+    if(!best||cost<best.cost)best={cost,v,mir}}
+  if(!best)return null;const P=rectCorners(cam,best.v,best.mir,h);if(m>=0&&!P[m])return null;
+  const rms=Math.sqrt(ks.reduce((s,k)=>s+(P[k][0]-px[k][0])**2+(P[k][1]-px[k][1])**2,0)/ks.length);
+  return {local:m,xy:m>=0?P[m]:null,yaw:best.v[2],rms,z:Math.hypot(best.v[0],best.v[1]),W:best.v[4],L:best.v[3],swapped:best.mir<0}}
+/* plane height of a layer: median height of its labelled corners above their labelled bottom corners, else a default */
+function layerHeight(cam,o,li){if(li===0)return {h:cam.base,measured:true};const p=o.points,W=cam.W,H=cam.H,hs=[];
+  for(let i=0;i<4;i++){const b=p[i],q=p[li*4+i];if(b[2]>0&&q[2]>0){const g=liftTo(cam,[b[0]*W,b[1]*H],cam.base);if(g)hs.push(camHeight(cam,[q[0]*W,q[1]*H],g))}}
+  hs.sort((a,b)=>a-b);if(hs.length)return {h:hs[(hs.length-1)>>1],measured:true};return {h:(LAYER_H[o.class_id]||LAYER_H[0])[li],measured:false}}
+/* car heading from another layer with 3+ corners (bottom first), used as a prior for the layer being completed */
+function layerYaw(cam,o,skip){const p=o.points,base=RECT_PRIOR[o.class_id]||RECT_PRIOR[0];
+  for(const lj of [0,1,2]){if(lj===skip)continue;const L=CAR_LAYERS[lj],known=L.map(s=>p[s][2]>0);if(known.filter(Boolean).length<3)continue;
+    const px=L.map(s=>[p[s][0]*cam.W,p[s][1]*cam.H]),side=known.map((k,i)=>k?Math.sign(camRay(cam,px[i])[1]):0).filter(Boolean);let {h}=layerHeight(cam,o,lj);
+    if(side.every(s=>s>0))h=Math.min(h,cam.h-.05);else if(side.every(s=>s<0))h=Math.max(h,cam.h+.05);else continue;
+    const f=rectFit(cam,px,known,h,lj===0?base:{W:base.W,Ws:50,L:base.L,Ls:50});if(f)return {yaw:f.yaw,s:.07,from:lj}}return null}
+let sugCache=null;
+function sugTarget(){const d=S.draw;if(d?.kind==='seq')return S.cur?.objects[d.oi]||null;return selObj()}
+/* -> [{layer, slot, n (normalised) | none, ...fit}] one per layer that has exactly 3 of 4 corners */
+function cornerSuggests(o){if(!o||!CARLIKE(o.class_id)||!S.cur)return [];const p=o.points,layers=[0,1,2].filter(li=>[0,1,2,3].filter(i=>p[li*4+i][2]>0).length===3);if(!layers.length)return [];
+  const cam=camFor();const key=(cam?cam.W+'x'+cam.H+':'+cam.off:'nocam')+':'+o.class_id+':'+p.slice(0,12).map(q=>q.join(',')).join(';');if(sugCache?.key===key)return sugCache.val;
+  const val=layers.map(li=>{const L=CAR_LAYERS[li],known=L.map(s=>p[s][2]>0),local=[0,1,2,3].find(i=>!known[i]),slot=L[local];
+    const image=()=>{const d=DIAG[local],a=d^1,c=d^2,x=p[L[a]][0]+p[L[c]][0]-p[L[d]][0],y=p[L[a]][1]+p[L[c]][1]-p[L[d]][1];return inReach(x,y)?{layer:li,slot,n:[x,y],method:'image'}:{layer:li,slot,none:'nofit'}};
+    if(!cam)return {...image(),nocam:true};
+    const px=L.map(s=>[p[s][0]*cam.W,p[s][1]*cam.H]),ks=[0,1,2,3].filter(i=>known[i]),side=ks.map(i=>Math.sign(camRay(cam,px[i])[1]));
+    let {h,measured}=layerHeight(cam,o,li);
+    if(side.every(s=>s>0))h=Math.min(h,cam.h-.05);else if(side.every(s=>s<0))h=Math.max(h,cam.h+.05);else return {...image(),horizon:true}; // corners on both sides of the horizon: plane through the camera, image is a line
+    const base=RECT_PRIOR[o.class_id]||RECT_PRIOR[0],pr=li===0?base:li===1&&measured?{W:base.W,Ws:.3,L:base.L,Ls:3}:{W:base.W,Ws:50,L:base.L,Ls:50};
+    const yp=layerYaw(cam,o,li),fit=rectFit(cam,px,known,h,pr,yp);if(!fit)return image();const n=[fit.xy[0]/cam.W,fit.xy[1]/cam.H];
+    return inReach(...n)?{layer:li,slot,n,method:'rect',h,measured,yawFrom:yp?.from,...fit}:{layer:li,slot,none:'nofit'}});
+  sugCache={key,val};return val}
+function drawSuggest(){const o=sugTarget();const d=S.dpr,col='#ffd36b';for(const s of cornerSuggests(o)){if(!s.n)continue;const [x,y]=toC(...s.n);ctx.save();ctx.strokeStyle=col;ctx.lineWidth=1.5*d;ctx.setLineDash([4*d,3*d]);
+  for(const k of [s.slot^1,s.slot^2]){const p=o.points[k];const [ax,ay]=toC(p[0],p[1]);ctx.beginPath();ctx.moveTo(ax,ay);ctx.lineTo(x,y);ctx.stroke()}
+  ctx.setLineDash([]);ctx.beginPath();ctx.arc(x,y,7*d,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(x-4*d,y);ctx.lineTo(x+4*d,y);ctx.moveTo(x,y-4*d);ctx.lineTo(x,y+4*d);ctx.stroke();
+  const txt=`建議 ${KP[o.class_id][s.slot]} · E`;ctx.font=`600 ${10*d}px sans-serif`;const tw=ctx.measureText(txt).width+8*d;ctx.fillStyle='#07101ed8';ctx.fillRect(x+10*d,y-7*d,tw,14*d);ctx.fillStyle=col;ctx.fillText(txt,x+14*d,y+4*d);ctx.restore()}}
+function sugNote(o){return cornerSuggests(o).map(s=>{const nm=`<b>${esc(KP[o.class_id][s.slot])}</b>`;
+  if(s.none)return `<div class="muted" style="font-size:11px">${LAYER_NAME[s.layer]}缺 ${nm}：這 3 點無法推算（投不到對應平面或結果離影像太遠）</div>`;
+  if(s.method==='image')return `<div class="sug bad" style="font-size:11px">◎ ${nm} 參考位置：${s.nocam?'沒有相機校正，':s.horizon?'3 點跨過地平線，':''}只用影像平行四邊形估計（不含透視，僅供參考）</div>`;
+  const bad=s.rms>Math.max(4,.06*o.box[3]*IH());
+  return `<div class="sug ${bad?'bad':''}" style="font-size:11px">◎ ${nm} 參考位置：距離 ${s.z.toFixed(1)} m${s.layer===0||s.measured?` · 寬 ${s.W.toFixed(2)} m · 長 ${s.L.toFixed(1)} m`:''}${s.layer&&s.measured?` · 高 ${s.h.toFixed(2)} m`:''} · 3 點殘差 ${s.rms.toFixed(1)}px${bad?'（3 點不像同一個矩形，請檢查）':''}${s.swapped?'（_1/_2 可能標反）':''}</div>`}).join('')}
+/* E / button: accept the suggestion of the slot being placed (seq mode), otherwise every layer's suggestion; points are visible (v=2) */
+function acceptSuggest(){const o=sugTarget(),all=cornerSuggests(o).filter(s=>s.n);if(!all.length){toast('同一層（底／中／頂）先標 3 個角，第 4 個留空，才會有參考位置');return}
+  const d=S.draw,armed=d?.kind==='seq'&&S.cur.objects[d.oi]===o?all.find(s=>s.slot===d.slot):null,use=armed?[armed]:all;
+  pushUndo();for(const s of use)o.points[s.slot]=[s.n[0],s.n[1],2];carMid(o);if(armed){if(d.single)S.draw=null;else nextSlot()}
+  S.selPt=use[use.length-1].slot;markDirty();toast(`已採用 ${use.map(s=>KP[o.class_id][s.slot]).join('、')} 的參考位置`)}
+function clearPoints(o){if(!o||!CLS[o.class_id].n)return;const n=o.points.filter(p=>p[2]>0).length;if(!n){toast('沒有點位可清除');return}pushUndo();o.points=o.points.map(()=>[0,0,0]);S.selPt=-1;
+  if(S.draw?.kind==='seq'&&S.cur.objects[S.draw.oi]===o)S.draw=null;markDirty();toast(`已清除 ${n} 個點位（Ctrl/⌘+Z 可復原）`)}
 function parallelogramFill(points){const pts=points.map(p=>[...p]),filled={};
   for(const L of CAR_LAYERS){const have=[0,1,2,3].filter(i=>pts[L[i]][2]>0);if(have.length!==3)continue;const m=[0,1,2,3].find(i=>!have.includes(i)),[a,c]=[0,1,2,3].filter(i=>i!==m&&i!==DIAG[m]);
     const x=pts[L[a]][0]+pts[L[c]][0]-pts[L[DIAG[m]]][0],y=pts[L[a]][1]+pts[L[c]][1]-pts[L[DIAG[m]]][1];if(inReach(x,y)){pts[L[m]]=[x,y,1];filled[L[m]]='parallelogram'}}
   return {points:pts,filled,calibrated:false}}
 async function rigidComplete(o){if(!S.cur||!CARLIKE(o.class_id))return;const c=S.cur,src=o.points.map(p=>[+p[0],+p[1],+p[2]]);src[12]=[0,0,0];src[13]=[0,0,0];let d;
+  const sg=cornerSuggests(o).find(s=>s.layer===0&&s.method==='rect');if(sg)src[sg.slot]=[sg.n[0],sg.n[1],1]; // 3-of-4 bottom: perspective rectangle fit first, so the upper layers build on it
   if(relabelReady()){try{d=await post('/api/complete-car',{package:S.pkg.name,file:c.file,points:src,box:o.box,cls:o.class_id})}catch(e){toast('worker 補點失敗，改用前端校正幾何：'+e.message,true)}}
   if(!d){const cam=camFor();d=cam?jsGeometryFill(src,cam):parallelogramFill(src)}if(S.cur!==c)return;
+  if(sg){d.points[sg.slot]=src[sg.slot];d.filled[sg.slot]='rectangle'}
   const slots=Object.keys(d.filled);if(!slots.length){toast(d.template&&!d.template.ok?`沒有可補的角：模板擬合差（殘差 ${d.template.residual_px}px），且沒有一面已標 3 個角`:'沒有可補的角：需要某一面已標 3 個角，或至少 5 個角分佈在 2 層（模板擬合）');return}
   pushUndo();for(const k of slots)o.points[+k]=d.points[+k].map(Number);carMid(o);markDirty();
-  const how={ground_plane:'地面單應性',vertical_height:'垂直高度',parallelogram:'平行四邊形',template:'剛體模板'};
+  const how={rectangle:'透視矩形',ground_plane:'地面單應性',vertical_height:'垂直高度',parallelogram:'平行四邊形',template:'剛體模板'};
   toast(`已補 ${slots.length} 點（遮擋）：`+slots.map(k=>`${KP[0][k]}·${how[d.filled[k]]||d.filled[k]}`).join('、'))}
 
 /* ---------------- wiring ---------------- */
@@ -1769,6 +1846,7 @@ document.addEventListener('keydown',e=>{
   if(k==='p'){setTool('pen');return}
   if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();deleteSelection();return}
   if(k==='q'){toggleOccluded();return}
+  if(k==='e'){acceptSuggest();return}
   if(k==='m'){flipSel();return}
   if(k==='h'){const objs=selIdx().map(i=>S.cur.objects[i]);if(objs.length){const on=!objs.every(o=>o._hidden);objs.forEach(o=>o._hidden=on);refresh()}return}
   if(k==='l'){const objs=selIdx().map(i=>S.cur.objects[i]);if(objs.length){const on=!objs.every(o=>o._locked);objs.forEach(o=>o._locked=on);refresh()}return}
