@@ -106,7 +106,7 @@ cd ~/Workspace/Tools/road_data_pipeline && .venv/bin/python camera_model.py cali
 
 **機車顯示與匯出**：左側「輔助」面板的「顯示機車（類別 5）」預設關閉。關閉時機車不出現在畫面、物件清單、元素分佈、篩選、標籤按鈕、重新自動標註類別與軌跡檢查中；標籤檔不變。「匯出含機車」（輔助面板與任務頁是同一個設定）預設關閉：YOLO／COCO 單包匯出會排除類別 5（COCO 也不列 motorcycle 類別），「匯出訓練資料集」的機車類別預設不勾。
 
-**類別**：0 車輛、1 行人、2 車道線、3 路標、4 卡車（含公車，保留車輛 12 點與前後中點）、5 機車（含腳踏車，只有框）。既有資料用 `road_data_pipeline/add_vehicle_types.py <pose_dataset>` 補上 4/5（只跑 COCO 偵測器，可續跑；`--revert` 可還原）。偵測器預設 `models/yolo11x.pt`（`ROAD_VEHICLE_DETECTOR` 可改）；找不到時退回 yolo11n，但 yolo11n 常把休旅車／MPV 誤判成卡車。Windows 需把 `yolo11x.pt` 放進 `D:\Lab\models`（或設定 `ROAD_MODEL_DIR`）。快捷鍵 1–6 切換標籤。
+**類別**：0 車輛、1 行人、2 車道線、3 路標、4 卡車（含公車，保留車輛 12 點與前後中點）、5 機車（含腳踏車，只有框）。既有資料用 `road_data_pipeline/legacy/add_vehicle_types.py <pose_dataset>` 補上 4/5（只跑 COCO 偵測器，可續跑；`--revert` 可還原）。偵測器預設 `models/yolo11x.pt`（`ROAD_VEHICLE_DETECTOR` 可改）；找不到時退回 yolo11n，但 yolo11n 常把休旅車／MPV 誤判成卡車。模型預設在 `road_data_pipeline/models/`（可用 `ROAD_MODEL_DIR` 改）。快捷鍵 1–6 切換標籤。
 
 **元素分佈**：影格進度條下方「元素分佈」逐類別畫出整包時間軸上哪些影格出現該元素（暗色＝被目前篩選排除），點擊跳轉；上方類別晶片只決定時間軸上標示哪些元素（可多選，記在瀏覽器），不會隱藏畫面中的框或點，也不改變影格清單與播放。
 

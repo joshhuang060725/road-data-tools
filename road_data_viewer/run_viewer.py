@@ -8,6 +8,7 @@ Standard library only. Original images/labels are read-only; edits go to
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import io
 import json
@@ -314,6 +315,8 @@ FLIP_IDX = {0: [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 12, 13, 14, 15, 16],
             1: [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]}
 FLIP_IDX[4] = FLIP_IDX[0]
 REVERSE_IDX = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 13, 12, 14, 15, 16]  # car/truck front<->rear
+RETRACK_MIN_RUN = 3  # objects a chain/ID needs before re-track suggests a merge or fill
+LEDGER_MIN_IOU = .3  # saved box -> edited box overlap that keeps a track ID (see Viewer.ledger)
 TRACK_UNDO_DEPTH = 20  # track operations kept per package in web_edits/_track_undo/<package>.json
 TRANSFER_MAX_BOX_ERR = .15  # structure transfer: skip frames whose fitted shape misses the box by > 15 % of its height
 PT_MIN, PT_MAX = -0.5, 1.5  # keypoints may be edited off-image (up to half an image); see output_row
@@ -644,6 +647,12 @@ class AutoLabelJobs:
         if device not in ("auto", "mps", "cuda", "cpu"):
             raise ValueError("device 必須是 auto/mps/cuda/cpu")
         workers = max(1, min(8, int(body.get("workers", 3))))
+        with self.lock:
+            for other in self.jobs:
+                if other["state"] in ("queued", "waiting", "running") and \
+                        other["output"] == str(output.resolve()) and other["stages"] == stages and \
+                        sorted(other["packages"]) == sorted(packages):
+                    raise ValueError(f"相同的任務已在佇列中（{other['name']}）")
         job = {"id": datetime.now().strftime("%Y%m%d_%H%M%S_") + f"{len(self.jobs) % 1000:03d}",
                "name": str(body.get("name", "")).strip()[:60] or source.name,
                "source": str(source.resolve()), "output": str(output.resolve()),
@@ -713,7 +722,8 @@ class AutoLabelJobs:
                 self._save()
             return
         cmd = [self.python(), "-u", str(runner), "--source", job["source"], "--output", job["output"],
-               "--stages", ",".join(job["stages"]), "--device", job["device"], "--workers", str(job["workers"])]
+               "--stages", ",".join(job["stages"]), "--device", job["device"], "--workers", str(job["workers"]),
+               "--cpu-workers", str(job["workers"])]
         if job["packages"]:
             cmd += ["--packages", *job["packages"]]
         log_dir = Path(job["output"]) / "pipeline_logs"
@@ -741,6 +751,14 @@ class AutoLabelJobs:
                     if stage:
                         with self.lock:
                             entry = job["progress"].setdefault(stage, {})
+                            running = entry.setdefault("running", {})
+                            if "frame" in event:  # inside one package (several run in parallel)
+                                running[event["package"]] = [event["frame"], event["frames"]]
+                                continue
+                            if event.get("package"):
+                                running.pop(event["package"], None)
+                            if event.get("state") in ("done", "error", "skip"):
+                                running.clear()
                             entry.update({k: v for k, v in event.items() if k != "stage"})
                             if event.get("state") == "start":
                                 job["message"] = dict((k, l) for k, l, _ in PIPELINE_STAGES).get(stage, stage)
@@ -926,6 +944,8 @@ class Viewer:
                           if p.get("camera_package") and p.get("can_context_jsonl")}
         self.context_cache = {}
         self.track_cache = {}
+        self.ledger_cache = {}
+        self.overrides_cache = {}
         self.stem_cache = {}
         self.pitch_cache = {}
         self.packed_cache = {}
@@ -1075,15 +1095,17 @@ class Viewer:
         path = self.pose / "tracks" / info["split"] / f"{name}.json"
         if not path.is_file():
             return None
-        opath = self.overrides_path(name)
-        key = (path.stat().st_mtime_ns, opath.stat().st_mtime_ns if opath.is_file() else None)
+        opath, lpath = self.overrides_path(name), self.ledger_path(name)
+        key = (path.stat().st_mtime_ns, opath.stat().st_mtime_ns if opath.is_file() else None,
+               lpath.stat().st_mtime_ns if lpath.is_file() else None)
         cached = self.track_cache.get(name)
         if cached and cached[0] == key:
             return cached[1]
         data = read_json(path)
         ov = self.track_overrides(name)
-        if ov["splits"] or ov["extra"]:
-            data = self._apply_overrides(name, data, ov)
+        ledger = self.ledger(name)
+        if ov["splits"] or ov["extra"] or ledger:
+            data = self._apply_overrides(name, data, ov, ledger)
         self.track_cache[name] = (key, data)
         return data
 
@@ -1092,11 +1114,19 @@ class Viewer:
         return self.edits / "_track_overrides" / f"{name}.json"
 
     def track_overrides(self, name):
+        """Fresh (mutable) copy of the package's overrides; the parsed file is cached by mtime."""
         path = self.overrides_path(name)
-        try:
-            ov = read_json(path) if path.is_file() else {}
-        except (OSError, json.JSONDecodeError):
-            ov = {}
+        mtime = path.stat().st_mtime_ns if path.is_file() else None
+        cached = self.overrides_cache.get(name)
+        if cached and cached[0] == mtime:
+            ov = json.loads(cached[1])
+        else:
+            try:
+                raw = path.read_text(encoding="utf-8") if mtime is not None else "{}"
+                ov = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                raw, ov = "{}", {}
+            self.overrides_cache[name] = (mtime, raw)
         return {"splits": ov.get("splits", []), "extra": ov.get("extra", {}), "next_tid": ov.get("next_tid"),
                 "next_lane_tid": ov.get("next_lane_tid")}
 
@@ -1118,7 +1148,119 @@ class Viewer:
         self.stem_cache[name] = (key, index)
         return index
 
-    def _apply_overrides(self, name, data, ov):
+    # ---------- ID ledger: track IDs saved with the edits (web_edits/_track_ids/<package>.json) ----------
+    # Track IDs used to be re-derived on every read by matching edited boxes back to the original
+    # rows (IoU >= .5), so a redrawn / re-auto-labelled box lost its ID, and a rebuild (row count
+    # change) dropped every ID of the frame. The ledger stores, per edited frame, the ID of every
+    # row as last saved plus its box, so IDs follow edits incrementally:
+    #   {"frames": {stem: {"sig", "ids", "cls", "boxes", "locked", "ns"}}}
+    # sig: class+box signature of the rows the ids belong to; locked: 1 = confirmed by a person
+    # (saved in the viewer / accepted re-track suggestion); ns: number of track splits that
+    # existed when written (later splits are applied on read).
+    def ledger_path(self, name):
+        return self.edits / "_track_ids" / f"{name}.json"
+
+    def ledger(self, name):
+        path = self.ledger_path(name)
+        if not path.is_file():
+            return {}
+        mtime = path.stat().st_mtime_ns
+        cached = self.ledger_cache.get(name)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            frames = read_json(path).get("frames", {})
+        except (OSError, json.JSONDecodeError):
+            frames = {}
+        self.ledger_cache[name] = (mtime, frames)
+        return frames
+
+    def write_ledger(self, name, updates):
+        """updates: {stem: entry | None}. Returns the previous entries (for undo)."""
+        with STATE_LOCK:
+            frames = dict(self.ledger(name))
+            before = {stem: frames.get(stem) for stem in updates}
+            for stem, entry in updates.items():
+                if entry is None:
+                    frames.pop(stem, None)
+                else:
+                    frames[stem] = entry
+            path = self.ledger_path(name)
+            if frames:
+                atomic_write(path, json.dumps({"version": 1, "frames": frames}, ensure_ascii=False,
+                                              separators=(",", ":")))
+            elif path.is_file():
+                path.unlink()
+            self.ledger_cache.pop(name, None)
+        return before
+
+    @staticmethod
+    def rows_sig(objects):
+        return hashlib.sha1(";".join(f"{o['class_id']} " + " ".join(f"{v:.5f}" for v in o["box"])
+                                     for o in objects).encode()).hexdigest()[:16]
+
+    def ledger_entry(self, name, objects, ids, locked):
+        nsplits = len(self.track_overrides(name)["splits"])
+        return {"sig": self.rows_sig(objects), "ids": [None if t is None else int(t) for t in ids],
+                "cls": [o["class_id"] for o in objects], "boxes": [[round(v, 5) for v in o["box"]] for o in objects],
+                "locked": [1 if (lk and t is not None) else 0 for t, lk in zip(ids, locked)], "ns": nsplits}
+
+    def _ledger_ids(self, name, entry):
+        """Entry ids with the splits made after it was written applied."""
+        splits = self.track_overrides(name)["splits"][entry.get("ns", 0):]
+        if not splits:
+            return list(entry["ids"])
+        k = self.stem_index(name).get(entry.get("_stem"), -1)
+        out = []
+        for tid in entry["ids"]:
+            for sp in splits:
+                if tid == sp["tid"] and k >= sp["from"]:
+                    tid = sp["new"]
+            out.append(tid)
+        return out
+
+    def ledger_locked(self, name, stem):
+        """Track IDs a person confirmed in this frame."""
+        entry = self.ledger(name).get(stem)
+        if not entry:
+            return set()
+        ids = self._ledger_ids(name, {**entry, "_stem": stem})
+        return {t for t, lk in zip(ids, entry.get("locked", [])) if lk and t is not None}
+
+    def _ledger_match(self, name, stem, objects):
+        """IDs from the ledger for the current objects: exact when the rows are unchanged, else
+        by box overlap with the rows as last saved (same track group, lanes excluded)."""
+        entry = self.ledger(name).get(stem)
+        if not entry:
+            return None
+        ids = self._ledger_ids(name, {**entry, "_stem": stem})
+        if entry.get("sig") == self.rows_sig(objects) and len(ids) == len(objects):
+            return ids
+        out = [None] * len(objects)
+        pairs = []
+        for i, obj in enumerate(objects):
+            g = TRACK_GROUP.get(obj["class_id"])
+            if not g or obj["class_id"] == LANE_CLASS:
+                continue
+            for j, (tid, cls, box) in enumerate(zip(ids, entry["cls"], entry["boxes"])):
+                if tid is not None and TRACK_GROUP.get(cls) == g:
+                    score = self._box_iou(obj["box"], box)
+                    if score >= LEDGER_MIN_IOU:
+                        pairs.append((score, i, j))
+        used = set()
+        for _, i, j in sorted(pairs, reverse=True):
+            if out[i] is None and j not in used and ids[j] not in out:
+                out[i] = ids[j]
+                used.add(j)
+        return out
+
+    def ledger_after_edit(self, name, filename, objects, ids, locked_ids=()):
+        """Entry for a frame rewritten by a track operation: ids per new object; a row keeps its
+        lock when its ID was confirmed before (or is listed in locked_ids)."""
+        keep = self.ledger_locked(name, Path(filename).stem) | set(locked_ids)
+        return self.ledger_entry(name, objects, ids, [t in keep for t in ids])
+
+    def _apply_overrides(self, name, data, ov, ledger=None):
         """Splits: from frame index `from` on, track `tid` is called `new`. Extra: boxes added
         in the viewer that belong to a track (matched by box in frame_track_ids). Track stats
         (first/last/n/classes) are recomputed from the original rows plus the extras."""
@@ -1141,8 +1283,18 @@ class Viewer:
             t["classes"][str(cls)] = t["classes"].get(str(cls), 0) + 1
             t["first"], t["last"], t["n"] = min(t["first"], k), max(t["last"], k), t["n"] + 1
 
+        ledger = ledger or {}
+        ledger_frames = {}
         for img in self.images(info):
             k = index[img.stem]
+            entry = ledger.get(img.stem)
+            if entry:
+                lids = self._ledger_ids(name, {**entry, "_stem": img.stem}) if ov["splits"][entry.get("ns", 0):] else entry["ids"]
+                ledger_frames[img.stem] = lids
+                for tid, cls in zip(lids, entry["cls"]):
+                    if tid is not None:
+                        count(tid, k, cls)
+                continue
             ids = frames.get(img.stem) or []
             rows = self.original_rows(name, img.name) or []
             if len(rows) == len(ids):
@@ -1154,7 +1306,7 @@ class Viewer:
                     count(ex["tid"], k, ex["cls"])
         for t in stats.values():
             t["cls"] = int(max(t["classes"], key=t["classes"].get))
-        return {**data, "frames": frames, "tracks": stats, "extra": ov["extra"]}
+        return {**data, "frames": frames, "tracks": stats, "extra": ov["extra"], "ledger": ledger_frames}
 
     def new_track_id(self, name, ov, lane=False):
         data = self.tracks(name) or {"tracks": {}}
@@ -1204,12 +1356,26 @@ class Viewer:
         inter = ix * iy
         return inter / (a[2] * a[3] + b[2] * b[3] - inter)
 
-    def frame_track_ids(self, name, filename, objects, edited, use_extra=True):
-        """Track ID per object of the current label (None = unknown). Edited frames are
-        matched back by lane curve or box overlap (same track group)."""
+    def frame_track_ids(self, name, filename, objects, edited, use_extra=True, use_ledger=True):
+        """Track ID per object of the current label (None = unknown). The ID ledger (IDs saved
+        with the edits) wins; objects it does not cover are matched back to the original rows
+        by lane curve or box overlap (same track group)."""
         data = self.tracks(name)
         if not data:
             return None
+        if use_ledger:
+            known = self._ledger_match(name, Path(filename).stem, objects)
+            if known is not None:
+                if all(t is not None for t in known):
+                    return known
+                derived = self.frame_track_ids(name, filename, objects, edited, use_extra, use_ledger=False) \
+                    or [None] * len(objects)
+                taken = {t for t in known if t is not None}
+                for i, t in enumerate(derived):
+                    if known[i] is None and t is not None and t not in taken:
+                        known[i] = t
+                        taken.add(t)
+                return known
         stem = Path(filename).stem
         ids = data["frames"].get(stem)
         out = [None] * len(objects)
@@ -1370,6 +1536,7 @@ class Viewer:
         frames, objs_by_file, hits_by_file, ids_by_file = [], {}, {}, {}
         for stem in stems:
             if not set(target) & set(data["frames"].get(stem) or ()) and \
+                    not set(target) & set((data.get("ledger") or {}).get(stem) or ()) and \
                     not any(ex["tid"] in target for ex in extra.get(stem, [])):
                 continue
             filename = stem + ".jpg"
@@ -1402,7 +1569,7 @@ class Viewer:
         skipped = []
         if op in ("rigid", "transfer"):
             skipped = self._geometry_track_op(name, op, body, objs_by_file, hits_by_file)
-        writes = {}
+        writes, post_ids = {}, {}
         for filename in frames:
             if filename in skipped:
                 continue
@@ -1431,6 +1598,8 @@ class Viewer:
                     if not keep:
                         o["points"] = [[0, 0, 0] for _ in range(17)]
             writes[filename] = serialize_labels([clip_box(o) for o in objects])
+            ids = ids_by_file[filename]
+            post_ids[filename] = [t for i, t in enumerate(ids) if i not in hit] if op == "delete" else list(ids)
         # every frame is validated above before anything is written
         undo = {}
         for filename, content in writes.items():
@@ -1440,7 +1609,10 @@ class Viewer:
         if not writes:
             return {**result, "frames": [], "count": 0, "skipped": skipped, "undo": None,
                     "undo_stack": self.track_undo_stack(name)}
-        entry = self.push_track_undo(name, str(body.get("label") or f"{op} T{tids[0]}"), undo)
+        ledger_before = self.write_ledger(name, {
+            Path(f).stem: self.ledger_after_edit(name, f, parse_rows(c.splitlines()), post_ids[f])
+            for f, c in writes.items()})
+        entry = self.push_track_undo(name, str(body.get("label") or f"{op} T{tids[0]}"), undo, ledger=ledger_before)
         if writes and self.jobs().get(name, {}).get("status", "new") == "new":
             self.update_job(name, {"status": "in_progress"})
         return {**result, "frames": list(writes), "count": len(writes), "skipped": skipped,
@@ -1503,6 +1675,7 @@ class Viewer:
             raise ValueError(f"Unknown track T{tid}")
         after = [all_stems[k] + ".jpg" for k in range(max(k0, t["first"]), t["last"] + 1)
                  if tid in (data["frames"].get(all_stems[k]) or ()) or
+                 tid in ((data.get("ledger") or {}).get(all_stems[k]) or ()) or
                  any(ex["tid"] == tid for ex in (data.get("extra") or {}).get(all_stems[k], []))]
         if k0 <= t["first"] or not after:
             raise ValueError("Split point must be inside the track (after its first frame)")
@@ -1523,6 +1696,131 @@ class Viewer:
                                      split={"tid": tid, "new": new})
         return {**result, "new_tid": new, "undo": entry, "undo_stack": self.track_undo_stack(name)}
 
+    # ---------- re-track: run the tracker on the current labels, suggest ID fixes ----------
+    def _tracker(self):
+        if str(PIPELINE_DIR) not in sys.path:
+            sys.path.append(str(PIPELINE_DIR))
+        import add_track_ids  # standard library only (shares lane_geometry with the viewer)
+        return add_track_ids
+
+    def retrack(self, name):
+        """Re-run add_track_ids' association on the labels as they are now (web_edits applied)
+        and compare its chains with the current IDs. Lanes are left alone. Returns suggestions,
+        each a list of (frame, object) -> track ID changes; nothing is written here.
+          fill   objects without an ID that the tracker puts on an existing track (or a new one)
+          merge  one chain carries two IDs that never appear in the same frame -> one ID
+          split  one ID sits on two chains that overlap in time (two objects) -> new ID
+        Objects whose ID a person confirmed (ledger lock) are counted in `locked`."""
+        tracker = self._tracker()
+        if not self.tracks(name):
+            raise ValueError("This package has no track IDs (run add_track_ids.py)")
+        info = self.package_paths(name)
+        can = {Path(f).stem: row for f, row in self.can_context(name).items()}
+        labels, current = {}, []
+        for k, img in enumerate(self.images(info)):
+            objects, edited = self.current_objects(name, img.name)
+            ids = self.frame_track_ids(name, img.name, objects, edited) or [None] * len(objects)
+            locked = self.ledger_locked(name, img.stem)
+            labels[img.stem] = [f"{o['class_id']} {o['box'][0]} {o['box'][1]} {o['box'][2]} {o['box'][3]}"
+                                if o["class_id"] != LANE_CLASS else "" for o in objects]
+            current.append((img.stem, objects, ids, [t in locked for t in ids]))
+        chains, _ = tracker.track_package(labels, can)
+        members = {}   # chain -> [(k, i, tid, locked)]
+        frames_of = {}  # tid -> {k}
+        for k, (stem, objects, ids, locks) in enumerate(current):
+            for i, (obj, tid, lk) in enumerate(zip(objects, ids, locks)):
+                if obj["class_id"] == LANE_CLASS:
+                    continue
+                if tid is not None:
+                    frames_of.setdefault(tid, set()).add(k)
+                c = chains[stem][i]
+                if c is not None:
+                    members.setdefault(c, []).append((k, i, tid, lk))
+        suggestions = []
+
+        def add(kind, items, to, frm=None):
+            if not items:
+                return
+            ks = sorted(k for k, _, _, _ in items)
+            cls = Counter(current[k][1][i]["class_id"] for k, i, _, _ in items).most_common(1)[0][0]
+            suggestions.append({"type": kind, "from": frm, "to": to, "cls": cls, "count": len(items),
+                                "first": ks[0], "last": ks[-1], "locked": sum(1 for *_, lk in items if lk),
+                                "changes": [[current[k][0], i] for k, i, _, _ in items]})
+
+        owner = {}  # tid -> chain where it is dominant (for split detection)
+        for c, items in sorted(members.items()):
+            votes = Counter(t for _, _, t, _ in items if t is not None)
+            locked_votes = Counter(t for _, _, t, lk in items if t is not None and lk)
+            main = max(votes, key=lambda t: (locked_votes[t], votes[t], -t)) if votes else None
+            if main is not None:
+                if main in owner:
+                    prev = owner[main]
+                    overlap = {k for k, _, t, _ in members[prev] if t == main} & {k for k, _, t, _ in items if t == main}
+                    if overlap:  # same ID on two simultaneous chains: the smaller one is another object
+                        small = c if len(items) <= len(members[prev]) else prev
+                        moved = [m for m in members[small] if m[2] == main]
+                        add("split", moved, "new", main)
+                        if small == prev:
+                            owner[main] = c
+                        continue
+                owner.setdefault(main, c)
+            for other in votes:
+                if other == main or votes[other] < RETRACK_MIN_RUN:
+                    continue
+                if main is not None and frames_of.get(other, set()) & frames_of.get(main, set()):
+                    continue  # both IDs appear in one frame: really two objects
+                add("merge", [m for m in items if m[2] == other], main, other)
+            if len(items) >= RETRACK_MIN_RUN or main is not None:
+                add("fill", [m for m in items if m[2] is None], main if main is not None else "new")
+        for n, s in enumerate(suggestions):
+            s["id"] = n
+        suggestions.sort(key=lambda s: (s["locked"] > 0, -s["count"]))
+        sig = hashlib.sha1(json.dumps([[s["type"], s["from"], s["to"], s["changes"]] for s in suggestions]).encode()).hexdigest()[:16]
+        counts = Counter(s["type"] for s in suggestions)
+        return {"package": name, "signature": sig, "suggestions": suggestions,
+                "summary": {k: counts.get(k, 0) for k in ("fill", "merge", "split")},
+                "objects": sum(s["count"] for s in suggestions)}
+
+    def retrack_apply(self, body):
+        """Apply accepted re-track suggestions (`accept`: suggestion ids) to the ID ledger. The
+        `signature` from the listing must still match (labels unchanged since). Labels are never
+        touched; one entry on the track undo stack."""
+        name = body.get("package", "")
+        result = self.retrack(name)
+        if body.get("signature") != result["signature"]:
+            raise ValueError("標籤在列出建議後有變動，請重新執行「重新追蹤」")
+        accept = {int(v) for v in body.get("accept") or []}
+        chosen = [s for s in result["suggestions"] if s["id"] in accept]
+        if not chosen:
+            raise ValueError("沒有選取任何建議")
+        with STATE_LOCK:
+            ov = self.track_overrides(name)
+            news = {}
+            for s in chosen:  # new_track_id advances ov["next_tid"], so each call gets a fresh ID
+                if s["to"] == "new":
+                    news[s["id"]] = self.new_track_id(name, ov)
+            if news:
+                self.write_overrides(name, ov)
+        changes = {}
+        for s in chosen:
+            to = news.get(s["id"], s["to"])
+            for stem, i in s["changes"]:
+                changes.setdefault(stem, {})[i] = to
+        updates, accepted = {}, set()
+        for stem, assign in changes.items():
+            filename = stem + ".jpg"
+            objects, edited = self.current_objects(name, filename)
+            ids = self.frame_track_ids(name, filename, objects, edited) or [None] * len(objects)
+            for i, to in assign.items():
+                ids[i] = to
+            accepted |= set(assign.values())
+            updates[stem] = self.ledger_after_edit(name, filename, objects, ids, locked_ids=assign.values())
+        before = self.write_ledger(name, updates)
+        label = str(body.get("label") or f"重新追蹤：套用 {len(chosen)} 項建議")
+        entry = self.push_track_undo(name, label, {}, ledger=before, count=len(updates))
+        return {"applied": len(chosen), "frames": len(updates), "new_tids": sorted(news.values()),
+                "undo": entry, "undo_stack": self.track_undo_stack(name)}
+
     # ---------- persistent undo for track operations ----------
     def track_undo_path(self, name):
         return self.edits / "_track_undo" / f"{name}.json"
@@ -1534,10 +1832,14 @@ class Viewer:
         except (OSError, json.JSONDecodeError):
             return []
 
-    def push_track_undo(self, name, label, frames, split=None, extras=None):
+    def push_track_undo(self, name, label, frames, split=None, extras=None, ledger=None, count=None):
         """split: {"tid", "new"} of a track split, undone by removing just that split.
-        extras: {stem: previous override extra list or None}, restored on undo."""
-        entry = {"label": label[:120], "count": len(frames), "created_at": now_iso(), "frames": frames}
+        extras: {stem: previous override extra list or None}, restored on undo.
+        ledger: {stem: previous ID-ledger entry or None}, restored on undo."""
+        entry = {"label": label[:120], "count": len(frames) if count is None else count,
+                 "created_at": now_iso(), "frames": frames}
+        if ledger:
+            entry["ledger"] = ledger
         if split:
             entry["split"] = split
         if extras:
@@ -1568,6 +1870,8 @@ class Viewer:
                 atomic_write(self.track_undo_path(name), json.dumps(stack, ensure_ascii=False))
             frames, split = entry["frames"], entry.get("split")
             extras = entry.get("extras")
+            if entry.get("ledger"):
+                self.write_ledger(name, entry["ledger"])
         restored = 0
         for filename, content in (frames or {}).items():
             if not valid_jpg(filename):
@@ -1589,6 +1893,10 @@ class Viewer:
                         if ex["tid"] == split["new"]:
                             ex["tid"] = split["tid"]
                 self.write_overrides(name, ov)
+            renamed = {stem: {**e, "ids": [split["tid"] if t == split["new"] else t for t in e["ids"]]}
+                       for stem, e in self.ledger(name).items() if split["new"] in e["ids"]}
+            if renamed:
+                self.write_ledger(name, renamed)
         if extras:
             with STATE_LOCK:
                 ov = self.track_overrides(name)
@@ -1603,7 +1911,7 @@ class Viewer:
     def frame_extras(self, name, filename, parsed, tids):
         """Override entries giving objects of a saved frame the track IDs in `tids` where matching
         against the original rows would not (hand-added boxes, lanes that were redrawn)."""
-        matched = self.frame_track_ids(name, filename, parsed, True, use_extra=False) or [None] * len(parsed)
+        matched = self.frame_track_ids(name, filename, parsed, True, use_extra=False, use_ledger=False) or [None] * len(parsed)
         want = []
         for o, t, m in zip(parsed, tids, matched):
             if t is None:
@@ -1629,9 +1937,20 @@ class Viewer:
         _, edited = self.label_paths(name, filename)
         objects = data.get("objects", [])
         content = serialize_labels(objects)
+        tracked = bool(self.tracks(name))
+        if tracked:  # the frame as it was, so replaced boxes can hand their IDs on
+            prev_objects, prev_edited = self.current_objects(name, filename)
+            prev_ids = self.frame_track_ids(name, filename, prev_objects, prev_edited) or []
         atomic_write(edited, content, encoding="ascii")
         tids = data.get("tids")
-        if isinstance(tids, list) and len(tids) == len(objects) and self.tracks(name):
+        given = isinstance(tids, list) and len(tids) == len(objects)
+        track_ids = None
+        if tracked:
+            parsed = parse_rows(content.splitlines())
+            track_ids = self._inherit_ids(name, filename, parsed, tids if given else None, prev_objects, prev_ids)
+            # saved by a person looking at the frame (tids sent) -> confirmed; propagate etc. -> not
+            self.write_ledger(name, {Path(filename).stem: self.ledger_entry(name, parsed, track_ids, [given] * len(parsed))})
+        if given and tracked:
             stem = Path(filename).stem
             want = self.frame_extras(name, filename, parse_rows(content.splitlines()), tids)
             with STATE_LOCK:
@@ -1644,7 +1963,37 @@ class Viewer:
                     self.write_overrides(name, ov)
         if self.jobs().get(name, {}).get("status", "new") == "new":
             self.update_job(name, {"status": "in_progress"})
-        return {"saved": True, "is_override": True, "objects": len(objects)}
+        return {"saved": True, "is_override": True, "objects": len(objects), "track_ids": track_ids}
+
+    def _inherit_ids(self, name, filename, parsed, tids, prev_objects, prev_ids):
+        """Track IDs for a frame being saved: the IDs sent by the page; then, for objects
+        without one, the ledger / original-row match; then the ID of a box from the previous
+        version of this frame that is gone now and overlaps it (re-auto-labelled or redrawn
+        objects keep their track). Each ID is used once."""
+        out = [None if t is None else int(t) for t in (tids or [None] * len(parsed))]
+        taken = {t for t in out if t is not None}
+        if None in out:
+            derived = self.frame_track_ids(name, filename, parsed, True) or []
+            for i, t in enumerate(derived):
+                if out[i] is None and t is not None and t not in taken:
+                    out[i] = t
+                    taken.add(t)
+        if None in out:
+            pairs = []
+            for i, obj in enumerate(parsed):
+                g = TRACK_GROUP.get(obj["class_id"])
+                if out[i] is not None or not g or obj["class_id"] == LANE_CLASS:
+                    continue
+                for j, (old, t) in enumerate(zip(prev_objects, prev_ids)):
+                    if t is not None and t not in taken and TRACK_GROUP.get(old["class_id"]) == g:
+                        score = self._box_iou(obj["box"], old["box"])
+                        if score >= LEDGER_MIN_IOU:
+                            pairs.append((score, i, t))
+            for _, i, t in sorted(pairs, reverse=True):
+                if out[i] is None and t not in taken:
+                    out[i] = t
+                    taken.add(t)
+        return out
 
     def track_rows(self, name):
         """[(stem, [current objects], [track id per object])] in time order. web_edits are
@@ -2220,6 +2569,8 @@ def make_handler(viewer: Viewer):
                         item["done"] = built.get(item["package"], [])
                     return self.send_json({"source": str(source), "has_compress": (source / "compress").is_dir(),
                                            "packages": pkgs})
+                if parsed.path == "/api/retrack":
+                    return self.send_json(viewer.retrack(q("package")))
                 if parsed.path == "/api/track-report":
                     return self.send_json(viewer.track_report(q("package")))
                 if parsed.path == "/api/track-undo":
@@ -2343,6 +2694,8 @@ def make_handler(viewer: Viewer):
                     return self.send_json(viewer.autolabel.cancel(data.get("id", "")))
                 if parsed.path == "/api/track-op":
                     return self.send_json(viewer.track_op(data))
+                if parsed.path == "/api/retrack/apply":
+                    return self.send_json(viewer.retrack_apply(data))
                 if parsed.path == "/api/track-undo":
                     return self.send_json(viewer.track_undo(data))
                 if parsed.path == "/api/complete-car":
@@ -2372,6 +2725,8 @@ def make_handler(viewer: Viewer):
                 original, edited = viewer.label_paths(name, filename)
                 if edited.is_file():
                     edited.unlink()
+                if Path(filename).stem in viewer.ledger(name):
+                    viewer.write_ledger(name, {Path(filename).stem: None})
                 return self.send_json({"restored": True,
                                        "has_original": viewer.original_rows(name, filename) is not None})
             except KeyError as exc:

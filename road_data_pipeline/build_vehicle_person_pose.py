@@ -24,15 +24,16 @@ from camera_car_structure import IDS, cars_in_frame, road_outputs
 import label_store
 import person_stage
 
-LAB = Path(os.environ.get("ROAD_LAB_ROOT", "D:/Lab"))
-POSE_PROJECT = Path(os.environ.get("ROAD_POSE_PROJECT", str(LAB / "pedestrian_pose")))
+HERE = Path(__file__).resolve().parent
+POSE_PROJECT = Path(os.environ.get("ROAD_POSE_PROJECT", str(HERE / "pose_project")))
 sys.path.insert(0, str(POSE_PROJECT / "src"))
 from train_occluded_skeleton import Completer
 
-MODEL_DIR = Path(os.environ.get("ROAD_MODEL_DIR", str(LAB / "models")))
+MODEL_DIR = Path(os.environ.get("ROAD_MODEL_DIR", str(HERE / "models")))
 CAR_MODEL = Path(os.environ.get("ROAD_CAR_MODEL", str(MODEL_DIR / "carkeypoint-20251209-StableDiffusion-Rep-9_4GFlops.onnx")))
 PERSON_MODEL = Path(os.environ.get("ROAD_PERSON_CROP_POSE", str(MODEL_DIR / "yolo11m-pose.pt")))
 PERSON_DETECTOR = Path(os.environ.get("ROAD_PERSON_DETECTOR", str(MODEL_DIR / "yolo11n.pt")))
+FRAME_PROGRESS_EVERY = 100  # frames between in-package progress lines (run_pipeline sets ROAD_FRAME_PROGRESS)
 ANNOTATION_VERSION = 4  # 4: packed labels, person_stage, vehicle types in the build
 COMPLETER = Path(os.environ.get("ROAD_COMPLETER", str(MODEL_DIR / "checkpoint.pt")))
 # Vehicle typing uses the larger COCO detector: on 400 dataset frames yolo11n called
@@ -261,7 +262,11 @@ def package(job):
     names = sorted(set(indexed) | {p.name for p in path.glob("*.jpg")})
     errors, batch, counts, frames = [], [], Counter(), {}
     size = None
-    for name in names:
+    report_frames = os.environ.get("ROAD_FRAME_PROGRESS") == "1"
+    for k, name in enumerate(names):
+        if report_frames and k % FRAME_PROGRESS_EVERY == 0:
+            print("@@progress " + json.dumps({"stage": "build", "package": path.name, "frame": k,
+                                              "frames": len(names)}), flush=True)
         if Path(name).name != name:
             raise ValueError(f"Invalid indexed filename in {path}")
         file = path/name

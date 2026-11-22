@@ -8,8 +8,8 @@ can be migrated without re-running the car/person teachers. Per-package markers 
 vehicle_type_reports/ make it resumable; re-running a half-done package is safe
 (retagged cars are no longer class 0, motorcycles already present are skipped).
 
-    python add_vehicle_types.py <pose_dataset> [--workers 3] [--device mps]
-    python add_vehicle_types.py <pose_dataset> --revert   # 4 -> 0, drop class 5
+    python legacy/add_vehicle_types.py <pose_dataset> [--workers 3] [--device mps]
+    python legacy/add_vehicle_types.py <pose_dataset> --revert   # 4 -> 0, drop class 5
 
 web_edits/ (viewer overrides) are never touched.
 """
@@ -21,7 +21,8 @@ import os
 from pathlib import Path
 import sys
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent  # road_data_pipeline/ (this file lives in legacy/)
+sys.path.insert(0, str(HERE))
 if not os.environ.get("ROAD_MODEL_DIR") and (HERE / "models").is_dir():
     os.environ["ROAD_MODEL_DIR"] = str(HERE / "models")
 if not os.environ.get("ROAD_POSE_PROJECT") and (HERE / "pose_project").is_dir():

@@ -26,6 +26,27 @@ python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
+## 目錄結構
+
+```text
+.
+├── README.md / HANDOFF.md / ROADMAP.md   總覽、交接說明、技術路線
+├── road_data_viewer/                      標註工具（只用標準庫）
+│   ├── run_viewer.py                      HTTP 服務器 + API
+│   ├── index.html                         整個前端（無建置步驟）
+│   ├── lane_geometry.py                   車道線幾何（viewer 與 pipeline 共用）
+│   └── start_mac.command / start_windows.bat
+└── road_data_pipeline/                    自動標註流程
+    ├── run_pipeline.py                    流程 runner（各階段的進入點）
+    ├── run_mac_dataset_pipeline.sh        Mac 預設路徑的包裝腳本
+    ├── relabel_worker.py                  給標註工具用的常駐推論 worker
+    ├── mac_dataset_audit.py … add_world_positions.py   各流程階段（見 pipeline HANDOFF）
+    ├── label_store.py / camera_model.py / car_rigid.py / frame_pitch.py / …   共用模組
+    ├── pose_project/src/                  行人遮擋關節補全模型
+    ├── legacy/                            已併入 build、不在預設流程的舊補強腳本
+    └── tools/                             除錯／預覽用小工具
+```
+
 ## 未包含在此倉庫的檔案
 
 以下檔案不公開，需自行放到對應位置：
@@ -40,6 +61,7 @@ python3.12 -m venv .venv
 ## 文件
 
 - [HANDOFF.md](HANDOFF.md)：整體架構、資料流程、本輪功能與已知問題
+- [ROADMAP.md](ROADMAP.md)：技術路線（分階段的改進計畫）
 - [road_data_viewer/README.md](road_data_viewer/README.md)：操作說明與快捷鍵
 - [road_data_viewer/HANDOFF.md](road_data_viewer/HANDOFF.md)：程式結構與 API
 - [road_data_pipeline/HANDOFF.md](road_data_pipeline/HANDOFF.md)：流程各階段、模型與 worker 協定

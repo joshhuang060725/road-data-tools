@@ -44,7 +44,8 @@ API（`make_handler`）：
 ```text
 web_edits/<split>/<package>/<stem>.txt      修改過的幀（56 欄，點可在 -0.5..1.5）
 web_edits/_track_overrides/<package>.json   軌跡拆分 + 手動加入框的軌跡 ID（extra）
-web_edits/_track_undo/<package>.json        軌跡操作復原堆疊（每包最近 20 步）
+web_edits/_track_undo/<package>.json        軌跡操作復原堆疊（每包最近 20 步；含 ID 帳本的前一版）
+web_edits/_track_ids/<package>.json         追蹤 ID 帳本：每個寫過的幀存每列的 ID、框、類別、鎖定
 web_edits/_review/<package>.json            審核狀態與問題標記
 web_edits/_jobs.json                        任務狀態
 ```
@@ -96,6 +97,13 @@ python3 run_viewer.py --root /tmp/rds_test --port 8767 --no-relabel
 - 在瀏覽器 console 直接呼叫內部函式（例如 `bezSync()`、`goFile(...)`、`trackOp(...)`）。
 - 用 `PointerEvent` 模擬拖曳。
 - 後端用 Python 直接建立 `Viewer(Path(root))` 呼叫方法。
+
+## 追蹤 ID 帳本與重新追蹤
+
+- `frame_track_ids` 先查帳本（`Viewer.ledger`）：列的類別＋框簽章相同就直接用存的 ID；不同時用框重疊（`LEDGER_MIN_IOU` = 0.3，同追蹤群組，車道線除外）對回上次存的框；剩下的才走原本「對回原始標籤」的路徑。
+- 寫入帳本的地方：`save_frame`（頁面送來的 `tids`；沒有 ID 的新框繼承同位置被替換掉的舊框 ID，見 `_inherit_ids`；頁面儲存＝鎖定，傳播等沒有 `tids` 的寫入不鎖定）、`track_op`、`retrack_apply`；「恢復原始標籤」會刪掉該幀的帳本。復原時一併還原帳本。
+- 帳本每筆記 `ns`（寫入時已有幾個拆分），讀取時只套用之後的拆分。
+- `retrack`（`GET /api/retrack`）：用 `road_data_pipeline/add_track_ids.track_package` 對目前標籤重跑關聯，和現有 ID 比較，產生 `fill`／`merge`／`split` 建議（兩個 ID 曾同幀出現就不建議合併）。`POST /api/retrack/apply` 帶 `signature`（標籤變了就拒絕）與 `accept`，只寫帳本。
 
 ## 地雷
 

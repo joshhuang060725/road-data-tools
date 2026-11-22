@@ -36,7 +36,7 @@ python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt          # Windows：.venv\Scripts\pip
 ```
 
-模型檔放在 `road_data_pipeline/models/`（打包時已附上）。服務器會自動找 `road_data_pipeline/.venv` 的 Python 啟動 worker，也可用 `--relabel-python` 或環境變數 `ROAD_RELABEL_PYTHON` 指定。
+模型檔放在 `road_data_pipeline/models/`（不在倉庫內，需自行放入，清單見 [README](README.md)）。服務器會自動找 `road_data_pipeline/.venv` 的 Python 啟動 worker，也可用 `--relabel-python` 或環境變數 `ROAD_RELABEL_PYTHON` 指定。
 
 ---
 
@@ -86,8 +86,8 @@ python3.12 -m venv .venv
 5. **機車顯示／匯出開關**：預設不顯示、不匯出類別 5，標籤檔不變。
 6. **點可拖出影像**：輸出時自動夾回邊界並標為遮擋。
 7. **鋼筆工具（車道線）**：選取車道線後顯示貝茲錨點曲線，拖錨點／手柄調整，雙擊加錨點、Alt＋點刪除；點依原本的弧長位置重新放上曲線。
-9. **關鍵幀**（`road_data_pipeline/select_keyframes.py`，流程中的 keyframes 階段）：30 fps 對 YOLO 太密，人工只標關鍵幀。依 CAN 累積行駛 4 m 或轉向 3° 取一幀（最少間隔 3 幀，行進中最多 30 幀、停車 150 幀），高速與轉彎自動變密、停車變疏；dataset1116 共 10,185 幀（約 8.7%）。網頁「篩選」的「只看關鍵幀」（K 鍵）只在關鍵幀間切換，進度條上方紫色刻度標示關鍵幀；「匯出訓練資料集」可選「只取關鍵幀」。所有幀仍保留給時序模型。
 8. **車道線追蹤**（取代原本的「鋼筆參考」5 星預覽）：選一條線（漏標的先用畫筆補一條）按「往前／往後追蹤」，一路追到失敗或接上既有的線，再一次接受全部或接受到某幀。演算法在 `road_data_pipeline/lane_track.py`。實測（24 條線、40 幀）：中位誤差約 3 px，舊版手繪線光流 24 次有 16 次在 15 幀內就停。
+9. **關鍵幀**（`road_data_pipeline/select_keyframes.py`，流程中的 keyframes 階段）：30 fps 對 YOLO 太密，人工只標關鍵幀。依 CAN 累積行駛 4 m 或轉向 3° 取一幀（最少間隔 3 幀，行進中最多 30 幀、停車 150 幀），高速與轉彎自動變密、停車變疏；dataset1116 共 10,185 幀（約 8.7%）。網頁「篩選」的「只看關鍵幀」（K 鍵）只在關鍵幀間切換，進度條上方紫色刻度標示關鍵幀；「匯出訓練資料集」可選「只取關鍵幀」。所有幀仍保留給時序模型。
 
 ---
 
@@ -101,12 +101,14 @@ python3.12 -m venv .venv
   - `output_row`：`road_data_viewer/run_viewer.py` 與 `road_data_pipeline/label_store.py`
   - 相機模型：`road_data_pipeline/camera_model.py` 與 `index.html` 的 camera model 區段
   - 流程階段清單：`run_viewer.py` 的 `PIPELINE_STAGES` 與 `run_pipeline.py` 的 `STAGES`
-- 跑 build 時 ultralytics 會印大量 `NMS time limit exceeded` 警告（見 `regen_20261118.log`），不影響結果。
+- 跑 build 時 ultralytics 會印大量 `NMS time limit exceeded` 警告，不影響結果。
 - 沒有自動化測試。驗證方式見 [road_data_viewer/HANDOFF.md](road_data_viewer/HANDOFF.md) 的「安全測試」：用 symlink 建一個測試根目錄，在另一個 port 啟動，不會改到正式資料。
 
 ---
 
 ## 5. 建議的下一步
+
+完整的技術路線（分階段、優先順序與完成標準）見 [ROADMAP.md](ROADMAP.md)。以下是本輪留下的具體待辦：
 
 - 時序模型訓練：輸入用交叉推論（A 半錄影訓練的 YOLO 跑 B 半，反之亦然），避免 YOLO 對訓練過的幀背答案；答案用人工關鍵幀加追蹤補齊的標記。建議把 CAN 車速、yaw rate 也當輸入，並對高速／轉彎片段過採樣、分組評估。
 - `add_track_ids.py` 的配對門檻（MAX_AGE、IoU）是固定值，高速時容易斷軌換號，可改成依車速調整。

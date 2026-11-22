@@ -13,11 +13,11 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 - 裝置：Mac 用 `--device mps`，Windows 用 `--device cuda`（請裝對應 CUDA 版的 torch），也可以用 `cpu`。
 - 環境變數（都有預設值）：
-  - `ROAD_MODEL_DIR`：預設 `./models`
-  - `ROAD_POSE_PROJECT`：預設 `./pose_project`
+  - `ROAD_MODEL_DIR`：預設 `road_data_pipeline/models`
+  - `ROAD_POSE_PROJECT`：預設 `road_data_pipeline/pose_project`（舊版 build 的預設是 `D:/Lab/...`，已改掉；`ROAD_LAB_ROOT` 不再使用）
   - 個別模型可再用 `ROAD_CAR_MODEL`、`ROAD_PERSON_DETECTOR`、`ROAD_PERSON_CROP_POSE`、`ROAD_VEHICLE_DETECTOR`、`ROAD_COMPLETER` 覆蓋。
 
-## 模型（`models/`，約 170 MB，已隨包附上）
+## 模型（`models/`，約 170 MB，不在倉庫內，需自行放入）
 
 | 檔案 | 用途 |
 |---|---|
@@ -25,7 +25,7 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `yolo11n.pt` | 行人偵測（PersonStage 第一步） |
 | `yolo11m-pose.pt` | 行人裁切放大後的 17 點姿態 |
 | `yolo11x.pt` | 卡車／機車（COCO truck、bus、motorcycle） |
-| `checkpoint.pt` | 行人遮擋關節補全（`pose_project` / `train_occluded_skeleton.py`） |
+| `checkpoint.pt` | 行人遮擋關節補全（`pose_project/src/train_occluded_skeleton.py`） |
 | `yolo11n-pose.pt` | 舊版行人流程，保留備用 |
 
 ## 執行流程
@@ -66,11 +66,13 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `frame_pitch.py` | 每幀俯仰修正：有車道線時用車道線平行性估計，沒有時用 CAN 縱向加速度 |
 | `relabel_worker.py` | 標註工具的常駐推論 worker（見下一節） |
 | `lane_track.py` | 網頁「車道線追蹤」的演算法（worker op `track_lane`） |
-| `add_vehicle_types.py`、`add_missing_persons.py` | 舊的單獨補強步驟；功能已併入 build，不在預設流程中 |
-| `preview_world.py` | 畫出 world 結果的預覽圖 |
-| `train_occluded_skeleton.py`、`pose_project/` | 行人遮擋關節補全的訓練實驗 |
-| `calibration/` | `sensing_front.json`（校正原始資料）、`sensing_front.fitted.json`、`car_template.json` |
-| `smoke/` | 小型冒煙測試資料 |
+| `legacy/add_vehicle_types.py`、`legacy/add_missing_persons.py` | 舊的單獨補強步驟；功能已併入 build，不在預設流程中（保留給舊資料補跑，`--revert` 可還原） |
+| `tools/preview_world.py` | 畫出 world 結果的預覽圖 |
+| `pose_project/src/train_occluded_skeleton.py` | 行人遮擋關節補全的模型定義與訓練（build 透過 `ROAD_POSE_PROJECT` 載入 `Completer`） |
+| `calibration/` | `sensing_front.json`（校正原始資料）、`sensing_front.fitted.json`、`car_template.json`（不在倉庫內） |
+| `smoke/` | 小型冒煙測試資料（含實車影像，不在倉庫內） |
+
+`../road_data_viewer/lane_geometry.py`（只用標準庫）由 `add_track_ids.py` 與 `lane_track.py` 透過 `sys.path` 共用，搬動時要一起改。
 
 改了相機校正後要重新產生 fitted 參數，並重跑 `world` 階段：
 

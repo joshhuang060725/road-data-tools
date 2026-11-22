@@ -243,7 +243,8 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
         <label>原始資料夾 <input id="alSource" placeholder="含 compress/ 的資料夾"><button id="alSourcePick">瀏覽…</button></label>
         <label>輸出資料夾 <input id="alOutput" placeholder="…_finish"><button id="alOutputPick">瀏覽…</button></label>
         <label>名稱 <input id="alName" placeholder="（選填）"></label>
-        <label>裝置 <select id="alDevice"><option value="auto">自動</option><option value="mps">Apple MPS</option><option value="cuda">CUDA</option><option value="cpu">CPU</option></select>　平行 <select id="alWorkers"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label>
+        <label>裝置 <select id="alDevice"><option value="auto">自動</option><option value="mps">Apple MPS</option><option value="cuda">CUDA</option><option value="cpu">CPU</option></select>　平行 <select id="alWorkers" title="同時處理幾個資料包（GPU 建置與 CPU 步驟都用這個數）；電腦較弱時選 1。每個資料包只會由一個平行程序處理"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>6</option><option>8</option></select></label>
+        <label>最近使用 <select id="alRecent"><option value="">—</option></select></label>
       </div>
       <div class="row" id="alStageChecks" style="margin-top:8px;flex-wrap:wrap;gap:10px"></div>
       <div class="row" style="margin-top:8px"><b style="font-size:12px">資料包</b><span id="alPkInfo" class="muted" style="font-size:12px"></span><div class="spacer"></div><button id="alPkAll">全選</button><button id="alPkTodo">只選未標註</button><button id="alPkNone">清除</button></div>
@@ -382,6 +383,7 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
     <div class="pane" id="pane-frame">
       <div class="group"><h4>影格資訊</h4><div id="frameInfo" class="empty-note">尚未載入影格</div></div>
       <div class="group"><h4>軌跡檢查 <label class="muted" style="text-transform:none;font-weight:400" title="在影像上以候選框顯示軌跡中斷處的內插框"><input type="checkbox" id="gapToggle"> 顯示漏標候選</label></h4><div id="trackCheck" class="empty-note">尚未載入</div></div>
+      <div class="group"><h4>重新追蹤 ID <span class="spacer"></span><button id="rtRun" title="用目前的標籤（含網頁修改）重跑追蹤，列出補 ID／合併／拆分建議；不改標籤，只改追蹤 ID">執行</button></h4><div id="retrack" class="muted" style="font-size:12px">依目前標籤重跑一次追蹤，找出遺失的 ID、斷掉的軌跡和重複的 ID。人工儲存過的 ID（🔒）預設不改。</div></div>
       <div class="group"><h4>此影格問題 <button id="addIssueBtn" title="切換到問題工具（I）">＋ 問題</button></h4><div id="frameIssues"></div></div>
       <div class="group"><h4>全包未解決問題</h4><div id="packIssues"></div></div>
       <div class="group"><h4>瀏覽器書籤 <button id="exportMarks">匯出</button></h4>
@@ -912,6 +914,7 @@ function renderSelBar(){const bar=$('#selBar');
 /* ---- track checks: car/truck flicker, heading reversals, gaps (from /api/track-report) ---- */
 S.tc={report:null,show:{flicker:12,reversals:12,gaps:15}};
 async function loadTrackCheck(){const box=$('#trackCheck');if(!S.pkg){box.innerHTML='尚未載入';return}
+  if(S.rt?.r&&S.rt.r.package!==S.pkg.name){S.rt.r=null;$('#retrack').textContent='依目前標籤重跑一次追蹤，找出遺失的 ID、斷掉的軌跡和重複的 ID。'}
   try{const r=await api('/api/track-report?package='+encodeURIComponent(S.pkg.name));S.tc.report=r;renderTrackCheck()}catch(e){box.textContent=e.message}}
 function frameFile(idx){return S.frames[idx]?.file}
 async function jumpTrack(idx,tid){const f=frameFile(idx);if(!f)return;await goFile(f);const i=S.cur?.objects.findIndex(o=>o._tid===tid);if(i>=0){S.multi.clear();S.sel=i;S.selPt=-1;refresh()}}
@@ -932,6 +935,31 @@ function renderTrackCheck(){const r=S.tc.report,box=$('#trackCheck');box.classLi
   $$('#trackCheck [data-rev]').forEach(b=>b.onclick=()=>{const x=rv[+b.dataset.rev];trackRun({tids:[x.tid],op:'reverse',only:x.files,label:`軌跡 T${x.tid} 第 ${x.first+1}${x.last>x.first?'–'+(x.last+1):''} 幀`})});
   $('#tcMajAll')?.addEventListener('click',()=>trackRun({tids:fl.map(t=>t.tid),op:'majority',label:`${fl.length} 條車型不一致的軌跡`}));
   $$('#trackCheck [data-more]').forEach(b=>b.onclick=()=>{S.tc.show[b.dataset.more]+=30;renderTrackCheck()})}
+/* ---- re-track (/api/retrack): tracker on the current labels -> fill / merge / split suggestions for the ID ledger ---- */
+S.rt={r:null,pick:new Set(),show:20};
+const RT_KIND={fill:'補 ID',merge:'合併',split:'拆分'};
+async function runRetrack(){const box=$('#retrack');if(!S.pkg)return;if(!(await guardDirty()))return;box.textContent='追蹤中…';
+  try{const r=await api('/api/retrack?package='+encodeURIComponent(S.pkg.name));S.rt.r=r;S.rt.show=20;S.rt.pick=new Set(r.suggestions.filter(s=>!s.locked).map(s=>s.id));renderRetrack()}catch(e){box.textContent=e.message}}
+function rtText(s){const to=s.to==='new'?'新 ID':trackLabel(s.to),name=CLS[s.cls]?.name||s.cls,span=`第 ${s.first+1}${s.last>s.first?'–'+(s.last+1):''} 幀`;
+  return s.type==='merge'?`${trackLabel(s.from)} → ${to}（${name}，${s.count} 個，${span}）`:s.type==='split'?`${trackLabel(s.from)} 同幀重複 → ${to}（${s.count} 個，${span}）`:`無 ID → ${to}（${name}，${s.count} 個，${span}）`}
+function renderRetrack(){const r=S.rt.r,box=$('#retrack');if(!r)return;const list=r.suggestions,sm=r.summary;
+  if(!list.length){box.innerHTML='<span class="muted">ID 和追蹤結果一致，沒有建議。</span>';return}
+  box.innerHTML=`<div class="tc"><div class="muted" style="margin-bottom:4px">補 ID ${sm.fill}・合併 ${sm.merge}・拆分 ${sm.split}（共 ${r.objects} 個物件）</div>
+    ${list.slice(0,S.rt.show).map(s=>`<div class="it" data-rt="${s.id}"><label class="t" style="cursor:pointer"><input type="checkbox" data-rtpick="${s.id}" ${S.rt.pick.has(s.id)?'checked':''}> <b>${RT_KIND[s.type]}</b> ${rtText(s)}${s.locked?` <span title="含 ${s.locked} 個人工確認過的 ID">🔒${s.locked}</span>`:''}</label></div>`).join('')}
+    ${list.length>S.rt.show?`<button class="more" id="rtMore">再顯示 ${Math.min(list.length-S.rt.show,30)} 筆（共 ${list.length}）</button>`:''}
+    <div style="display:flex;gap:6px;margin-top:6px"><button id="rtAll">全選</button><button id="rtNone">全不選</button><div class="spacer"></div><button id="rtApply" class="primary">套用所選（${S.rt.pick.size}）</button></div>
+    <div class="muted" style="font-size:11px;margin-top:4px">點一列跳到該處。只改追蹤 ID，不改標籤；可按「↶ 復原軌跡操作」還原。</div></div>`;
+  $$('#retrack [data-rtpick]').forEach(b=>b.onchange=()=>{const id=+b.dataset.rtpick;b.checked?S.rt.pick.add(id):S.rt.pick.delete(id);$('#rtApply').textContent=`套用所選（${S.rt.pick.size}）`});
+  $$('#retrack [data-rt]').forEach(el=>el.onclick=e=>{if(e.target.closest('input,label'))return;const s=list.find(x=>x.id===+el.dataset.rt);if(s)jumpTrack(s.first,s.from??s.to)});
+  $('#rtMore')?.addEventListener('click',()=>{S.rt.show+=30;renderRetrack()});
+  $('#rtAll').onclick=()=>{list.forEach(s=>S.rt.pick.add(s.id));renderRetrack()};$('#rtNone').onclick=()=>{S.rt.pick.clear();renderRetrack()};
+  $('#rtApply').onclick=applyRetrack}
+async function applyRetrack(){const r=S.rt.r;if(!r||!S.rt.pick.size)return;const n=r.suggestions.filter(s=>S.rt.pick.has(s.id)),locked=n.reduce((a,s)=>a+s.locked,0);
+  if(!confirm(`套用 ${n.length} 項 ID 建議（${n.reduce((a,s)=>a+s.count,0)} 個物件）${locked?`，其中 ${locked} 個是人工確認過的 ID`:''}？\n只改追蹤 ID，可復原。`))return;
+  try{const res=await post('/api/retrack/apply',{package:S.pkg.name,signature:r.signature,accept:[...S.rt.pick]});S.trackStack=res.undo_stack||S.trackStack;
+    await showAt(S.index,{force:true});await loadTrackCheck();toast(`已套用 ${res.applied} 項，${res.frames} 幀${res.new_tids.length?`，新 ID ${res.new_tids.map(trackLabel).join('、')}`:''}`);await runRetrack()}
+  catch(e){toast(e.message,true)}}
+$('#rtRun').onclick=runRetrack;
 async function loadGapCands(){if(!S.cur||!S.pkg||!S.settings.gapCands||S.rl.cands.length)return;const file=S.cur.file;
   try{const r=await api('/api/track-gaps?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(file));if(S.cur?.file!==file||S.rl.cands.length)return;
     S.rl.cands=r.candidates.filter(c=>c.class_id!==MOTO||motoOn()).map(c=>{const w=wrapObj(c);w._tid=c.tid;w.src='gap';w.score=null;return w});markDups();renderRelabel();draw()}catch{}}
@@ -1102,8 +1130,8 @@ function updateRowFromObjects(file,objs,edited){const r=rowOf(file);if(!r)return
 
 /* ---------------- save / restore ---------------- */
 async function saveFrame(){const c=S.cur;if(!c)return true;let objs;try{objs=c.objects.map(normalizeObj)}catch(e){toast(e.message,true);return false}
-  try{await post('/api/save-frame',{package:S.pkg.name,file:c.file,objects:objs,tids:c.objects.map(o=>o._tid??null)});
-    if(S.cur===c){c.dirty=false;c.is_override=true}updateRowFromObjects(c.file,objs,true);if(S.pkg.status==='new')S.pkg.status='in_progress';drawTrack();refresh();toast('已儲存到 web_edits');loadTrackCheck();return true}
+  try{const res=await post('/api/save-frame',{package:S.pkg.name,file:c.file,objects:objs,tids:c.objects.map(o=>o._tid??null)});
+    if(S.cur===c){c.dirty=false;c.is_override=true;if(res?.track_ids?.length===c.objects.length)c.objects.forEach((o,k)=>o._tid=res.track_ids[k])}updateRowFromObjects(c.file,objs,true);if(S.pkg.status==='new')S.pkg.status='in_progress';drawTrack();refresh();toast('已儲存到 web_edits');loadTrackCheck();return true}
   catch(e){toast('儲存失敗：'+e.message,true);return false}}
 async function restoreFrame(){const c=S.cur;if(!c?.is_override||!confirm('刪除此影格的網頁修改，恢復原始標籤？'))return;try{await api('/api/save-frame?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(c.file),{method:'DELETE'});if(S.follow.source?.file===c.file)clearFollow();c.dirty=false;await showAt(S.index,{force:true});updateRowFromObjects(c.file,S.cur.objects,false);drawTrack();toast('已恢復原始標籤')}catch(e){toast(e.message,true)}}
 async function propagate(){const c=S.cur;if(!c)return;const src=S.sel>=0?[S.cur.objects[S.sel]]:c.objects;if(!src.length){toast('沒有可傳播的物件');return}
@@ -1217,7 +1245,7 @@ async function setView(v){if(v==='tasks'&&S.cur?.dirty&&!(await guardDirty()))re
 /* ---------------- auto-label: per-stage progress + job queue (run_pipeline.py on this machine) ---------------- */
 S.al={data:null,timer:null,pk:[],sel:new Set(),openLog:new Set()};
 const AL_STATE={queued:'排隊中',waiting:'等待中',running:'執行中',done:'完成',error:'失敗',cancelled:'已取消',interrupted:'中斷'};
-const DOT_STAGES=[['build','建置'],['heading','車頭'],['tracks','追蹤'],['world','3D']];
+const DOT_STAGES=[['build','建置'],['heading','車頭'],['tracks','追蹤'],['keyframes','關鍵幀'],['world','3D']];
 function stageDots(name){const d=S.al.data?.progress?.packages?.[name]||[];return `<span class="stagedots" title="${DOT_STAGES.map(([k,l])=>l+(d.includes(k)?' ✓':' —')).join('　')}">${DOT_STAGES.map(([k])=>`<i class="${d.includes(k)?'on':''}"></i>`).join('')}</span>`}
 function alBar(done,total){const pct=total?Math.round(done/total*100):0;return `<div class="bar"><i style="width:${pct}%;background:var(--lime)"></i></div><span class="muted" style="font-size:11px">${done} / ${total}${total?`（${pct}%）`:''}</span>`}
 async function pollAutolabel(){clearTimeout(S.al.timer);if($('#tasksView').classList.contains('hidden'))return;
@@ -1229,12 +1257,19 @@ function renderAutolabel(){const d=S.al.data;if(!d)return;$('#alOut').textConten
   if(!d.runner)$('#alStages').insertAdjacentHTML('beforeend','<div class="al-stage" style="border-color:var(--orange)"><b>執行器尚未安裝</b><small>需要 road_data_pipeline/run_pipeline.py；可以排入任務，但要等執行器就緒才能執行。</small></div>');
   $('#alJobs').innerHTML=d.jobs.length?d.jobs.slice(0,6).map(j=>{const prog=j.stages.map(k=>{const p=j.progress[k]||{},lab=d.stages.find(x=>x.key===k)?.label||k,mark=p.state==='done'?'✓':p.state==='error'?'✗':p.state==='skip'?'略過':p.state==='start'?(p.total?`${p.done||0}/${p.total}`:'…'):'';return `<span class="muted">${esc(lab)}${mark?' <b style="color:#c6d4e3">'+mark+'</b>':''}</span>`}).join('　');
     return `<div class="al-job"><div class="row"><span class="al-chip ${j.state}">${AL_STATE[j.state]||j.state}</span><b>${esc(j.name)}</b><span class="muted">${j.package_count} 包 · ${esc(j.device)} · ${j.workers} 平行</span><span class="muted mono" style="font-size:11px">${esc(j.source)} → ${esc(j.output)}</span><div class="spacer"></div>${['queued','waiting','running'].includes(j.state)?`<button data-alcancel="${j.id}">取消</button>`:''}<button data-allog="${j.id}">${S.al.openLog.has(j.id)?'隱藏紀錄':'紀錄'}</button></div>
-      <div class="row" style="margin-top:4px">${prog}</div>${j.message?`<div class="muted" style="margin-top:3px">${esc(j.message)}</div>`:''}${S.al.openLog.has(j.id)?`<pre>${esc((j.log||[]).join('\n'))||'（沒有輸出）'}</pre>`:''}</div>`}).join(''):'<div class="muted" style="font-size:12px">尚無自動標註任務。</div>';
+      <div class="row" style="margin-top:4px">${prog}</div>${alRunning(j)}${j.message?`<div class="muted" style="margin-top:3px">${esc(j.message)}</div>`:''}${S.al.openLog.has(j.id)?`<pre>${esc((j.log||[]).join('\n'))||'（沒有輸出）'}</pre>`:''}</div>`}).join(''):'<div class="muted" style="font-size:12px">尚無自動標註任務。</div>';
   $$('#alJobs [data-alcancel]').forEach(x=>x.onclick=async()=>{if(!confirm('取消這個自動標註任務？執行中的步驟會被停止。'))return;try{await post('/api/autolabel/cancel',{id:x.dataset.alcancel});pollAutolabel()}catch(e){toast(e.message,true)}});
   $$('#alJobs [data-allog]').forEach(x=>x.onclick=()=>{const id=x.dataset.allog;S.al.openLog.has(id)?S.al.openLog.delete(id):S.al.openLog.add(id);renderAutolabel()});
   $$('#taskRows [data-dots]').forEach(td=>td.innerHTML=stageDots(td.dataset.dots))}
+/* packages being processed right now (one per parallel worker), with frames done inside each */
+function alRunning(j){if(j.state!=='running')return '';const rows=Object.entries(j.progress||{}).flatMap(([k,p])=>Object.entries(p.running||{}).map(([pk,[f,n]])=>[k,pk,f,n]));
+  if(!rows.length)return '';return `<div class="al-run" style="margin-top:4px;display:grid;grid-template-columns:auto 1fr auto;gap:2px 8px;font-size:11px;align-items:center">${rows.map(([k,pk,f,n])=>{const pct=n?Math.round(f/n*100):0;return `<span class="mono muted">${esc(pk)}</span><div class="bar"><i style="width:${pct}%;background:var(--lime)"></i></div><span class="muted">${f} / ${n} 幀</span>`}).join('')}</div>`}
+function alRecentList(){return Array.isArray(S.settings.alRecent)?S.settings.alRecent:[]}
+function renderAlRecent(){$('#alRecent').innerHTML='<option value="">—</option>'+alRecentList().map((r,k)=>`<option value="${k}">${esc(r.source.split(/[\\/]/).pop())} → ${esc(r.output.split(/[\\/]/).pop())}</option>`).join('')}
+function rememberAl(source,output,workers){const list=alRecentList().filter(r=>!(r.source===source&&r.output===output));S.settings.alRecent=[{source,output},...list].slice(0,8);S.settings.alWorkers=workers;saveSettings()}
 function openAlForm(){const f=$('#alForm');f.classList.toggle('hidden');if(f.classList.contains('hidden'))return;const d=S.al.data||{};
-  if(!$('#alSource').value)$('#alSource').value=d.source||'';if(!$('#alOutput').value)$('#alOutput').value=d.output||'';
+  renderAlRecent();if(S.settings.alWorkers)$('#alWorkers').value=String(S.settings.alWorkers);const last=alRecentList()[0];
+  if(!$('#alSource').value)$('#alSource').value=last?.source||d.source||'';if(!$('#alOutput').value)$('#alOutput').value=last?.output||d.output||'';
   $('#alStageChecks').innerHTML=(d.stages||[]).map(x=>`<label class="muted" title="${esc(x.detail)}"><input type="checkbox" data-alstage="${x.key}" checked> ${esc(x.label)}</label>`).join('');loadAlPackages()}
 async function loadAlPackages(){const src=$('#alSource').value.trim();if(!src){$('#alPk').innerHTML='<div class="empty-note">先選原始資料夾</div>';return}
   try{const r=await api('/api/autolabel/source?source='+encodeURIComponent(src)+'&output='+encodeURIComponent($('#alOutput').value.trim()));
@@ -1248,7 +1283,7 @@ function alPkInfo(){const sel=S.al.pk.filter(p=>S.al.sel.has(p.package));$('#alP
 async function submitAl(){const stages=$$('[data-alstage]').filter(c=>c.checked).map(c=>c.dataset.alstage),usable=S.al.pk.filter(p=>p.usable),pk=[...S.al.sel];
   if(!pk.length){toast('請選至少一個資料包',true);return}
   const body={source:$('#alSource').value.trim(),output:$('#alOutput').value.trim(),name:$('#alName').value,stages,device:$('#alDevice').value,workers:+$('#alWorkers').value,packages:pk.length===usable.length?[]:pk};
-  try{await post('/api/autolabel/jobs',body);toast('已加入自動標註佇列');$('#alForm').classList.add('hidden');pollAutolabel()}catch(e){toast(e.message,true)}}
+  try{await post('/api/autolabel/jobs',body);rememberAl(body.source,body.output,body.workers);toast('已加入自動標註佇列');$('#alForm').classList.add('hidden');pollAutolabel()}catch(e){toast(e.message,true)}}
 async function pickFolder(input,after){let cur=input.value.trim();const dlg=document.createElement('div');dlg.className='fsdlg';document.body.appendChild(dlg);
   const close=()=>dlg.remove();dlg.onclick=e=>{if(e.target===dlg)close()};
   async function show(path){try{const r=await api('/api/fs?path='+encodeURIComponent(path||''));cur=r.path;
@@ -1261,6 +1296,7 @@ async function pickFolder(input,after){let cur=input.value.trim();const dlg=docu
 $('#alNew').onclick=openAlForm;$('#alCancelForm').onclick=()=>$('#alForm').classList.add('hidden');$('#alSubmit').onclick=submitAl;
 $('#alSourcePick').onclick=()=>pickFolder($('#alSource'),()=>{if(!$('#alOutput').value.trim()||$('#alOutput').dataset.auto){$('#alOutput').value=$('#alSource').value.replace(/[\\/]+$/,'')+'_finish';$('#alOutput').dataset.auto='1'}loadAlPackages()});
 $('#alOutputPick').onclick=()=>pickFolder($('#alOutput'),()=>{delete $('#alOutput').dataset.auto;loadAlPackages()});
+$('#alRecent').onchange=e=>{const r=alRecentList()[+e.target.value];if(e.target.value===''||!r)return;$('#alSource').value=r.source;$('#alOutput').value=r.output;delete $('#alOutput').dataset.auto;loadAlPackages()};
 $('#alSource').onchange=loadAlPackages;$('#alOutput').onchange=()=>{delete $('#alOutput').dataset.auto;loadAlPackages()};
 $('#alPkAll').onclick=()=>{S.al.sel=new Set(S.al.pk.filter(p=>p.usable).map(p=>p.package));renderAlPackages()};
 $('#alPkTodo').onclick=()=>{S.al.sel=new Set(S.al.pk.filter(p=>p.usable&&!p.done.includes('build')).map(p=>p.package));renderAlPackages()};
