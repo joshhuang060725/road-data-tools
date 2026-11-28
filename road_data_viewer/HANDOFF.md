@@ -30,7 +30,7 @@
   - `export_yolo` / `export_coco`
 - 模組函式：
   - `serialize_labels`：驗證並序列化，點的範圍是 `PT_MIN..PT_MAX` = −0.5..1.5
-  - `output_row`：輸出時把影像外的點夾回邊界，並設 v=1
+  - `output_row`：從 `road_data_pipeline.label_store` 共用；輸出時把影像外的點夾回邊界，並設 v=0
   - `flip_object`、`clip_box`
 
 API（`make_handler`）：
@@ -152,7 +152,8 @@ python3 run_viewer.py --root /tmp/rds_test --port 8767 --no-relabel
 
 ## 地雷
 
-- `output_row` 在 `run_viewer.py` 與 `road_data_pipeline/label_store.py` 各有一份，規則要一致。
+- 12 槽訓練匯出已於 2026-11-28 實作：共用 `label_store.export_training_row`，固定內部類別映射 `0→0 car、4→1 truck、1→2 person、5→3 motorcycle`；車道線／路標不進物件模型。`legacy` 才保留 17 槽／內部類別格式。
+- `output_row` 現由 `run_viewer.py` 直接匯入 `road_data_pipeline/label_store.py`，不能在 viewer 另寫不同規則。
 - `frames` API 的 `classes` 是**各類別的數量陣列**（索引＝類別），不是物件類別清單。
 - 軌跡 ID 不寫在標籤裡：原始列用 `tracks/` 的順序對應；web_edits 改過的幀依框位置（IoU ≥ 0.5）對回原始列，手動新增的框靠 `_track_overrides` 的 `extra`。
 - 車道線點一律夾在影像內（0–1）；其他類別的點可到 −0.5..1.5。

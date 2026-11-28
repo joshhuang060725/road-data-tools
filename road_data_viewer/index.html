@@ -232,6 +232,7 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
     <select id="taskState"><option value="all">全部狀態</option><option value="new">新建</option><option value="in_progress">標註中</option><option value="validation">驗收中</option><option value="completed">已完成</option></select>
     <label class="muted"><input type="checkbox" id="exportImages"> YOLO 匯出含影像</label>
     <label class="muted" title="YOLO / COCO / 訓練資料集匯出是否包含機車（類別 5）；預設不含"><input type="checkbox" id="exportMoto"> 匯出含機車</label>
+    <label class="muted" title="12 槽是物件模型訓練規格；legacy 保留原本 17 槽格式"><select id="exportSpec"><option value="12" selected>12 點訓練規格</option><option value="legacy">legacy 17 點</option></select></label>
     <div class="spacer"></div>
     <button id="openExport" class="primary">匯出訓練資料集…</button>
     <button id="reloadData">重新整理</button>
@@ -260,6 +261,7 @@ button.link{background:none;border:none;padding:0 2px;color:var(--cyan);font-siz
       <label>名稱 <input id="xName"></label>
       <label>範圍 <select id="xScope"><option value="all">全部資料包</option><option value="shown">任務列表目前顯示的資料包</option></select></label>
       <label>抽樣 <select id="xStride"><option value="1">全部影格</option><option value="2">每 2 幀取 1（1/2）</option><option value="3">每 3 幀取 1（1/3）</option><option value="5">每 5 幀取 1</option><option value="10">每 10 幀取 1</option><option value="30">每 30 幀取 1（約每秒 1 幀）</option><option value="key">只取關鍵幀（依車速／轉向）</option></select></label>
+      <label>標註規格 <select id="xSpec"><option value="12" selected>12 點物件模型（預設）</option><option value="legacy">legacy 17 點</option></select></label>
     </div>
     <div class="row" id="xClasses" style="margin-top:8px"></div>
     <div class="row" style="margin-top:6px">
@@ -1258,7 +1260,7 @@ function renderTasks(){const q=$('#taskSearch').value.toLowerCase(),sp=$('#taskS
   <td><button data-open class="primary">開啟</button> <button data-exp="yolo">YOLO</button> <button data-exp="coco">COCO</button></td></tr>`}).join('')||'<tr><td colspan="9" class="muted">沒有符合的資料包</td></tr>';
   $$('#taskRows tr[data-p]').forEach(tr=>{const name=tr.dataset.p;tr.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>{setView('work');if(S.pkg?.name!==name)openPackage(name)});
     tr.querySelectorAll('[data-job]').forEach(el=>el.onchange=async()=>{try{const job=await post('/api/job',{package:name,[el.dataset.job]:el.value});const p=S.packages.find(x=>x.name===name);Object.assign(p,{status:job.status,assignee:job.assignee});if(S.pkg?.name===name)Object.assign(S.pkg,{status:job.status});renderTasks();renderSummary();toast('已更新任務')}catch(e){toast(e.message,true)}});
-    tr.querySelectorAll('[data-exp]').forEach(b=>b.onclick=()=>{const a=document.createElement('a');a.href=`/api/export?package=${encodeURIComponent(name)}&format=${b.dataset.exp}${$('#exportImages').checked?'&images=1':''}${S.settings.exportMoto?'':'&exclude=5'}`;a.click()})})}
+    tr.querySelectorAll('[data-exp]').forEach(b=>b.onclick=()=>{const a=document.createElement('a');a.href=`/api/export?package=${encodeURIComponent(name)}&format=${b.dataset.exp}&spec=${encodeURIComponent($('#exportSpec').value)}${$('#exportImages').checked?'&images=1':''}${S.settings.exportMoto?'':'&exclude=5'}`;a.click()})})}
 async function setView(v){if(v==='tasks'&&S.cur?.dirty&&!(await guardDirty()))return;$('#tasksView').classList.toggle('hidden',v!=='tasks');$('#workView').classList.toggle('hidden',v!=='work');$('#navTasks').classList.toggle('on',v==='tasks');$('#navWork').classList.toggle('on',v==='work');
   if(v==='tasks'){stop();pollAutolabel();try{const m=await api('/api/meta');S.meta=m;S.packages=m.packages;renderSummary();renderTasks()}catch(e){toast(e.message,true)}}else{resizeCanvas();drawTrack();drawChart()}}
 
@@ -1325,12 +1327,13 @@ $('#alPkNone').onclick=()=>{S.al.sel.clear();renderAlPackages()};
 /* ---------------- dataset export ---------------- */
 let xPoll=null;
 function shownPackages(){return $$('#taskRows tr[data-p]').map(tr=>tr.dataset.p)}
-function exportBody(){const classes=$$('.xCls:checked').map(x=>+x.value);return {name:$('#xName').value.trim(),packages:$('#xScope').value==='shown'?shownPackages():null,classes,stride:$('#xStride').value==='key'?'key':+$('#xStride').value,only_with_classes:$('#xOnly').checked,remap:$('#xRemap').checked}}
+function exportBody(){const classes=$$('.xCls:checked').map(x=>+x.value),spec=$('#xSpec').value;return {name:$('#xName').value.trim(),packages:$('#xScope').value==='shown'?shownPackages():null,classes,spec,stride:$('#xStride').value==='key'?'key':+$('#xStride').value,only_with_classes:$('#xOnly').checked,remap:spec==='legacy'&&$('#xRemap').checked}}
 function exportEstimate(){const b=exportBody(),names=b.packages?new Set(b.packages):null,pk=S.packages.filter(p=>!names||names.has(p.name));const n=pk.reduce((a,p)=>a+(b.stride==='key'?(p.keyframes||0):Math.ceil(p.images/b.stride)),0);
   $('#xEstimate').textContent=`${pk.length} 包 · 約 ${n.toLocaleString()} 幀${b.only_with_classes?'（不含沒有所選類別的影格，實際會更少）':''} · 影像會複製（exFAT 無法連結），約 ${(n*0.5/1024).toFixed(1)} GB`}
 function openExport(){const p=$('#exportPanel');p.classList.toggle('hidden');if(p.classList.contains('hidden'))return;
   if(!$('#xName').value){const d=new Date();$('#xName').value=`export_${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`}
-  if(!$('#xClasses').innerHTML)$('#xClasses').innerHTML='<span class="muted">類別</span> '+CLS.map((c,i)=>`<label><input type="checkbox" class="xCls" value="${i}" ${i===MOTO&&!S.settings.exportMoto?'':'checked'}><span class="dot" style="background:${c.color}"></span>${c.name}</label>`).join('');
+  if(!$('#xClasses').innerHTML)$('#xClasses').innerHTML='<span class="muted">類別</span> '+CLS.map((c,i)=>`<label><input type="checkbox" class="xCls" value="${i}" ${(i===0||i===1||i===4||(i===MOTO&&S.settings.exportMoto))?'checked':''}><span class="dot" style="background:${c.color}"></span>${c.name}</label>`).join('');
+  const syncSpec=()=>{$('#xRemap').disabled=$('#xSpec').value!=='legacy';$('#xRemap').parentElement.title=$('#xSpec').value==='legacy'?'':'12 點規格固定使用 0 car／1 truck／2 person／3 motorcycle'};syncSpec();$('#xSpec').oninput=syncSpec;
   $$('#exportPanel input,#exportPanel select').forEach(e=>e.oninput=exportEstimate);exportEstimate();pollExport()}
 function renderExport(st){const box=$('#xProgress');if(!st||st.state==='idle'){box.innerHTML='';return}
   const pct=st.total?Math.round(st.done/st.total*100):0;

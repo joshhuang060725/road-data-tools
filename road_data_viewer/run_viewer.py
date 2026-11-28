@@ -34,6 +34,10 @@ from lane_geometry import LANE_CLASS, LANE_ID_START, LANE_SPLIT_ID_START, lane_d
 
 APP_DIR = Path(__file__).resolve().parent
 PIPELINE_DIR = Path(os.environ.get("ROAD_PIPELINE_DIR", str(APP_DIR.parent / "road_data_pipeline")))
+if str(PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_DIR))
+from label_store import (TRAINING_CLASS_MAP, TRAINING_CLASS_NAMES, export_training_row,
+                         output_row, training_data_yaml)
 CLASS_NAMES = ("car", "person", "roadlane", "traffic_sign", "truck", "motorcycle")
 CLASS_POINTS = (14, 17, 15, 0, 14, 0)  # truck keeps the car cuboid points; motorcycle is box only
 CAR_LIKE = (0, 4)
@@ -425,21 +429,6 @@ def clip_box(obj):
     obj["points"] = [[min(PT_MAX, max(PT_MIN, float(p[0]))), min(PT_MAX, max(PT_MIN, float(p[1]))), int(p[2])]
                      if int(p[2]) else [0, 0, 0] for p in obj["points"]]
     return obj
-
-
-def output_row(line):
-    """Label row as it leaves the viewer (exports): keypoints edited outside the image are
-    pulled onto the image border and marked occluded (v=1), so every output is valid
-    normalised YOLO-pose. web_edits keep the true off-image position for later editing.
-    Same rule as road_data_pipeline/label_store.output_row."""
-    v = line.split()
-    if len(v) != 56:
-        return line.strip()
-    for i in range(5, 56, 3):
-        x, y, vis = float(v[i]), float(v[i + 1]), int(float(v[i + 2]))
-        if vis and not (0 <= x <= 1 and 0 <= y <= 1):
-            v[i], v[i + 1], v[i + 2] = f"{min(1.0, max(0.0, x)):.7f}", f"{min(1.0, max(0.0, y)):.7f}", "1"
-    return " ".join(v)
 
 
 def serialize_labels(objects):
@@ -862,9 +851,14 @@ class DatasetExport:
         stride = 1 if keyframes else int(body.get("stride", 1))
         if not 1 <= stride <= 1000:
             raise ValueError("stride must be 1..1000 or 'key'")
+        spec = str(body.get("spec", "12")).lower()
+        if spec not in ("12", "17", "legacy"):
+            raise ValueError("spec must be 12 or legacy")
+        if spec == "12" and body.get("remap", False):
+            raise ValueError("12-slot object export uses fixed training class IDs; do not remap")
         return {"name": name, "packages": [n for n in all_names if n in set(wanted)], "classes": classes,
                 "remap": bool(body.get("remap", False)), "only_with_classes": bool(body.get("only_with_classes", False)),
-                "stride": stride, "keyframes": keyframes}
+                "stride": stride, "keyframes": keyframes, "spec": spec}
 
     def start(self, body):
         cfg = self.settings(body)
@@ -884,7 +878,9 @@ class DatasetExport:
     def _run(self, cfg, out):
         try:
             v = self.viewer
-            names = [CLASS_NAMES[c] for c in cfg["classes"]] if cfg["remap"] else list(CLASS_NAMES)
+            is_pose12 = cfg["spec"] == "12"
+            names = list(TRAINING_CLASS_NAMES) if is_pose12 else ([CLASS_NAMES[c] for c in cfg["classes"]]
+                                                                  if cfg["remap"] else list(CLASS_NAMES))
             index = {c: (i if cfg["remap"] else c) for i, c in enumerate(cfg["classes"])}
             plan, counts = [], {"frames": {"train": 0, "val": 0}, "instances": {n: 0 for n in names},
                                "skipped_without_classes": 0, "edited_frames": 0}
@@ -899,12 +895,17 @@ class DatasetExport:
                     if i % cfg["stride"] or (keys is not None and image.name not in keys):
                         continue
                     lines, edited = v.current_rows(info["name"], image.name)
-                    lines = [output_row(line) for line in lines if line.strip()]
                     rows = []
                     for line in lines:
                         fields = line.split()
-                        if len(fields) == 56 and fields[0].isdigit() and int(fields[0]) in index:
-                            rows.append(" ".join([str(index[int(fields[0])]), *fields[1:]]))
+                        if len(fields) != 56 or not fields[0].isdigit() or int(fields[0]) not in index:
+                            continue
+                        if is_pose12:
+                            exported = export_training_row(line, "12")
+                            if exported is not None:
+                                rows.append(exported)
+                        else:
+                            rows.append(" ".join([str(index[int(fields[0])]), *output_row(line).split()[1:]]))
                     if cfg["only_with_classes"] and not rows:
                         counts["skipped_without_classes"] += 1
                         continue
@@ -929,7 +930,7 @@ class DatasetExport:
                     (out / kind / split).mkdir(parents=True, exist_ok=True)
             counts["warnings"] = [f"{split} split is empty" for split in ("train", "val")
                                   if not counts["frames"][split]]
-            (out / "data.yaml").write_text(data_yaml(out.as_posix(), names), encoding="utf-8")
+            (out / "data.yaml").write_text(data_yaml(out.as_posix(), names, cfg["spec"]), encoding="utf-8")
             atomic_write(out / "manifest.json", json.dumps(
                 {"settings": cfg, "names": names, "counts": counts, "source": str(v.root),
                  "labels": "web_edits preferred over pose_dataset/labels (packed per package)",
@@ -2569,24 +2570,38 @@ class Viewer:
                 "template": reply.get("template")}
 
     # ---------- export ----------
-    def export_yolo(self, info, with_images, exclude=()):
+    def export_yolo(self, info, with_images, exclude=(), spec="12"):
         buffer = io.BytesIO()
         split, name = info["split"], info["name"]
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("data.yaml", data_yaml(".", CLASS_NAMES))
+            archive.writestr("data.yaml", data_yaml(".", CLASS_NAMES, spec))
             for image in self.images(info):
                 rows, _ = self.current_rows(name, image.name)
-                text = "".join(output_row(r) + "\n" for r in rows if r.strip() and int(r.split(" ", 1)[0]) not in exclude)
+                text_rows = []
+                for row in rows:
+                    if not row.strip() or int(row.split(" ", 1)[0]) in exclude:
+                        continue
+                    exported = export_training_row(row, spec)
+                    if exported is not None:
+                        text_rows.append(exported)
+                text = "".join(row + "\n" for row in text_rows)
                 archive.writestr(f"labels/{split}/{name}/{image.stem}.txt", text)
                 if with_images:
                     archive.write(image, f"images/{split}/{name}/{image.name}")
         return buffer.getvalue()
 
-    def export_coco(self, info, exclude=()):
-        categories = [{"id": i + 1, "name": n, "supercategory": "road",
-                       "keypoints": KEYPOINT_NAMES[n],
-                       "skeleton": [[a + 1, b + 1] for a, b in SKELETONS[n]]}
-                      for i, n in enumerate(CLASS_NAMES) if i not in exclude]
+    def export_coco(self, info, exclude=(), spec="12"):
+        if str(spec).lower() in ("17", "legacy"):
+            categories = [{"id": i + 1, "name": n, "supercategory": "road",
+                           "keypoints": KEYPOINT_NAMES[n],
+                           "skeleton": [[a + 1, b + 1] for a, b in SKELETONS[n]]}
+                          for i, n in enumerate(CLASS_NAMES) if i not in exclude]
+        else:
+            point_names = ["left_shoulder", "right_shoulder", "left_elbow", "right_elbow", "left_wrist", "right_wrist",
+                           "left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle"]
+            excluded_export = {TRAINING_CLASS_MAP[c] for c in exclude if c in TRAINING_CLASS_MAP}
+            categories = [{"id": i + 1, "name": n, "supercategory": "road", "keypoints": point_names, "skeleton": []}
+                          for i, n in enumerate(TRAINING_CLASS_NAMES) if i not in excluded_export]
         images, annotations = [], []
         for image_id, image in enumerate(self.images(info), 1):
             size = jpeg_size(image) or (0, 0)
@@ -2594,13 +2609,22 @@ class Viewer:
             images.append({"id": image_id, "file_name": f"{info['split']}/{info['name']}/{image.name}",
                            "width": width, "height": height})
             rows, _ = self.current_rows(info["name"], image.name)
-            for obj in parse_rows([output_row(r) for r in rows if r.strip()]):
-                cls = obj["class_id"]
-                if cls not in range(N_CLASSES) or cls in exclude:
+            for row in rows:
+                if not row.strip() or int(row.split(" ", 1)[0]) in exclude:
                     continue
-                cx, cy, bw, bh = obj["box"]
+                fields = (export_training_row(row, spec) or "").split()
+                if len(fields) not in (56, 41):
+                    continue
+                cls = int(fields[0])
+                if str(spec).lower() in ("17", "legacy") and cls not in range(N_CLASSES):
+                    continue
+                cx, cy, bw, bh = map(float, fields[1:5])
                 kps, visible = [], 0
-                for x, y, v in obj["points"][:CLASS_POINTS[cls]]:
+                points = [fields[i:i + 3] for i in range(5, len(fields), 3)]
+                if str(spec).lower() in ("17", "legacy"):
+                    points = points[:CLASS_POINTS[cls]]
+                for x, y, v in points:
+                    x, y, v = float(x), float(y), int(float(v))
                     kps.extend([round(x * width, 2), round(y * height, 2), int(v)])
                     visible += int(v) > 0
                 bbox = [round((cx - bw / 2) * width, 2), round((cy - bh / 2) * height, 2),
@@ -2615,9 +2639,8 @@ class Viewer:
         return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
-def data_yaml(path, names):
-    return (f"path: {path}\ntrain: images/train\nval: images/val\n"
-            "names: {" + ", ".join(f"{i}: {n}" for i, n in enumerate(names)) + "}\nkpt_shape: [17, 3]\n")
+def data_yaml(path, names, spec="12"):
+    return training_data_yaml(path, spec, names)
 
 
 def valid_jpg(filename):
@@ -2781,10 +2804,11 @@ def make_handler(viewer: Viewer):
                     info = viewer.package_paths(q("package"))
                     fmt = q("format", "yolo")
                     exclude = {int(c) for c in q("exclude").split(",") if c.strip().isdigit()}
+                    spec = q("spec", "12")
                     if fmt == "coco":
-                        body, ctype, ext = viewer.export_coco(info, exclude), "application/json", "coco.json"
+                        body, ctype, ext = viewer.export_coco(info, exclude, spec), "application/json", "coco.json"
                     elif fmt == "yolo":
-                        body = viewer.export_yolo(info, q("images") == "1", exclude)
+                        body = viewer.export_yolo(info, q("images") == "1", exclude, spec)
                         ctype, ext = "application/zip", "yolo.zip"
                     else:
                         return self.send_json({"error": "Unknown format"}, 400)

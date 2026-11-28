@@ -60,7 +60,7 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 | 檔案 | 用途 |
 |---|---|
-| `label_store.py` | 每包一個標籤檔的讀寫（`read_labels` / `write_labels` / `read_final` / `output_row`），只用標準庫。格式說明在檔頭 |
+| `label_store.py` | 每包一個標籤檔的讀寫，以及共用訓練匯出重排（`export_training_row` / `training_data_yaml`）；只用標準庫。內部 56 欄格式不變。 |
 | `camera_model.py` | 相機模型（針孔 + 一參數除法畸變 + 高度與 yaw/pitch/roll）。`--dump` 會產生 `calibration/sensing_front.fitted.json` 給網頁用 |
 | `car_rigid.py` | 學習／擬合車輛剛體模板（`calibration/car_template.json`） |
 | `frame_pitch.py` | 每幀俯仰修正：有車道線時用車道線平行性估計，沒有時用 CAN 縱向加速度 |
@@ -96,7 +96,8 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## 地雷
 
-- `label_store.output_row` 與 `road_data_viewer/run_viewer.py` 的 `output_row` 要保持一致。
+- 12 槽物件訓練匯出已於 2026-11-28 實作在 `label_store`，viewer 直接匯入：內部 `0→0 car、4→1 truck、1→2 person、5→3 motorcycle`；車道線／路標不匯出。`legacy` 仍可選舊 17 槽。
+- `output_row` 只有 `label_store` 一份實作，viewer 直接匯入；影像外點夾回邊界後設 v=0。
 - `camera_model.py` 有改時，`road_data_viewer/index.html` 的相機模型移植也要改。
 - `run_pipeline.py` 的 `STAGES` 改了時，`run_viewer.py` 的 `PIPELINE_STAGES` 也要改。
 - 標籤一律 56 欄（類別、框 4 欄、17 組 x y v），沒用到的點填 `0 0 0`。

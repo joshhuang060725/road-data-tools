@@ -33,6 +33,16 @@ from pathlib import Path
 
 FORMAT = "packed-v1"
 
+# Training export only.  The on-disk annotation format deliberately remains the
+# 56-field / 17-slot format documented above.
+TRAINING_CLASS_NAMES = ("car", "truck", "person", "motorcycle")
+TRAINING_CLASS_MAP = {0: 0, 4: 1, 1: 2, 5: 3}
+POSE12_FLIP_IDX = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10)
+POSE12_OKS_SIGMAS = (0.079, 0.079, 0.072, 0.072, 0.062, 0.062,
+                     0.107, 0.107, 0.087, 0.087, 0.089, 0.089)
+_POSE12_SLOTS = {0: tuple(range(12)), 4: tuple(range(12)),
+                 1: tuple(range(5, 17)), 5: ()}
+
 
 def label_path(pose: Path, split: str, package: str) -> Path:
     return Path(pose) / "labels" / split / f"{package}.txt"
@@ -126,15 +136,66 @@ def frame_time_ns(image_name: str) -> int | None:
 
 def output_row(line: str) -> str:
     """Keypoints edited outside the image in the viewer (web_edits may hold x/y in
-    [-0.5, 1.5]) leave as valid YOLO-pose: pulled onto the image border, visibility 1."""
+    [-0.5, 1.5]) leave as valid YOLO-pose: pulled onto the image border, visibility 0.
+    An out-of-image point must not contribute pose loss."""
     v = line.split()
     if len(v) != 56:
         return line.strip()
     for i in range(5, 56, 3):
         x, y, vis = float(v[i]), float(v[i + 1]), int(float(v[i + 2]))
         if vis and not (0 <= x <= 1 and 0 <= y <= 1):
-            v[i], v[i + 1], v[i + 2] = f"{min(1.0, max(0.0, x)):.7f}", f"{min(1.0, max(0.0, y)):.7f}", "1"
+            v[i], v[i + 1], v[i + 2] = f"{min(1.0, max(0.0, x)):.7f}", f"{min(1.0, max(0.0, y)):.7f}", "0"
     return " ".join(v)
+
+
+def export_training_row(line: str, spec: str = "12") -> str | None:
+    """Return one training label row, or None when the class is not in *spec*.
+
+    ``12`` is the object-pose training contract. ``17``/``legacy`` preserves the
+    old internal-class, 17-slot row for compatibility.  This is shared by the
+    viewer and command-line exporter so their labels cannot silently diverge.
+    """
+    spec = str(spec).lower()
+    row = output_row(line)
+    if spec in ("17", "legacy"):
+        return row
+    if spec != "12":
+        raise ValueError("spec must be '12', '17', or 'legacy'")
+    fields = row.split()
+    if len(fields) != 56:
+        return None
+    try:
+        internal_class = int(fields[0])
+    except ValueError:
+        return None
+    exported_class = TRAINING_CLASS_MAP.get(internal_class)
+    if exported_class is None:
+        return None  # roadlane and traffic_sign are separate/not exported
+    points = []
+    if internal_class == 5:  # motorcycle is intentionally box-only for now
+        points = ["0", "0", "0"] * 12
+    else:
+        for slot in _POSE12_SLOTS[internal_class]:
+            start = 5 + slot * 3
+            points.extend(fields[start:start + 3])
+    return " ".join([str(exported_class), *fields[1:5], *points])
+
+
+def training_data_yaml(path: str, spec: str = "12", names=None) -> str:
+    """Ultralytics dataset YAML for an export specification."""
+    spec = str(spec).lower()
+    if spec in ("17", "legacy"):
+        names = tuple(names or ("car", "person", "roadlane", "traffic_sign", "truck", "motorcycle"))
+        return (f"path: {path}\ntrain: images/train\nval: images/val\n"
+                "names: {" + ", ".join(f"{i}: {name}" for i, name in enumerate(names)) + "}\n"
+                "kpt_shape: [17, 3]\n")
+    if spec != "12":
+        raise ValueError("spec must be '12', '17', or 'legacy'")
+    return (f"path: {path}\ntrain: images/train\nval: images/val\n"
+            "names: {" + ", ".join(f"{i}: {name}" for i, name in enumerate(TRAINING_CLASS_NAMES)) + "}\n"
+            "kpt_shape: [12, 3]\n"
+            "flip_idx: [" + ", ".join(map(str, POSE12_FLIP_IDX)) + "]\n"
+            "kpt_oks_sigmas: [" + ", ".join(map(str, POSE12_OKS_SIGMAS)) + "]\n")
 
 
 def read_final(pose: Path, split: str, package: str, edits: Path | None = None):
@@ -152,7 +213,7 @@ def read_final(pose: Path, split: str, package: str, edits: Path | None = None):
     return out
 
 
-def export_yolo(pose: Path, out: Path, frames_filter=None, link=False):
+def export_yolo(pose: Path, out: Path, frames_filter=None, link=False, spec: str = "12"):
     """Expand to the classic Ultralytics layout (images/<split>/..., labels/<split>/...).
     Meant for a training disk; the viewer's export dataset feature adds class filters
     and subsampling on top of the same reader."""
@@ -172,4 +233,7 @@ def export_yolo(pose: Path, out: Path, frames_filter=None, link=False):
                     os.link(src / image, img_out)
                 else:
                     img_out.write_bytes((src / image).read_bytes())
-            lab_out.write_text("".join(r + "\n" for r in rows), encoding="ascii")
+            exported = (export_training_row(r, spec) for r in rows)
+            lab_out.write_text("".join(r + "\n" for r in exported if r is not None), encoding="ascii")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "data.yaml").write_text(training_data_yaml(str(out), spec), encoding="utf-8")
