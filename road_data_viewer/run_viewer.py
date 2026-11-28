@@ -955,6 +955,9 @@ class Viewer:
         self.track_cache = {}
         self.ledger_cache = {}
         self.overrides_cache = {}
+        # bumped by this process's own overrides / ledger writes: part of the tracks() key, so
+        # in-process writes never depend on mtime granularity (exFAT: 10 ms) or a size change
+        self.write_gen = {}
         self.stem_cache = {}
         self.pitch_cache = {}
         self.packed_cache = {}
@@ -1157,7 +1160,9 @@ class Viewer:
         if not path.is_file():
             return None
         opath, lpath = self.overrides_path(name), self.ledger_path(name)
-        key = (file_stamp(path), file_stamp(opath), file_stamp(lpath))  # sidecar, overrides, ID ledger
+        gen = self.write_gen.get
+        key = (file_stamp(path), (file_stamp(opath), gen(("ov", name), 0)),  # sidecar, overrides, ID ledger
+               (file_stamp(lpath), gen(("ledger", name), 0)))
         cached = self.track_cache.get(name)
         if cached and cached[0] == key:
             return cached[1]
@@ -1178,29 +1183,39 @@ class Viewer:
         return self.edits / "_track_overrides" / f"{name}.json"
 
     def track_overrides(self, name):
-        """Fresh (mutable) copy of the package's overrides; the parsed file is cached by mtime."""
+        """Fresh (mutable) copy of the package's overrides; the parsed file is cached by
+        (mtime, size) and dropped on this process's own writes (write_overrides)."""
         path = self.overrides_path(name)
-        mtime = path.stat().st_mtime_ns if path.is_file() else None
+        stamp = file_stamp(path)
         cached = self.overrides_cache.get(name)
-        if cached and cached[0] == mtime:
+        if cached and cached[0] == stamp:
             ov = json.loads(cached[1])
         else:
             try:
-                raw = path.read_text(encoding="utf-8") if mtime is not None else "{}"
+                raw = path.read_text(encoding="utf-8") if stamp is not None else "{}"
                 ov = json.loads(raw)
             except (OSError, json.JSONDecodeError):
                 raw, ov = "{}", {}
-            self.overrides_cache[name] = (mtime, raw)
+            self.overrides_cache[name] = (stamp, raw)
         return {"splits": ov.get("splits", []), "extra": ov.get("extra", {}), "next_tid": ov.get("next_tid"),
                 "next_lane_tid": ov.get("next_lane_tid")}
 
+    def bump_write(self, kind, name):
+        """Mark an in-process write of the overrides ("ov") or ledger ("ledger") of a package."""
+        with self._pkg_locks_guard:  # leaf lock (callers may hold STATE_LOCK)
+            self.write_gen[(kind, name)] = self.write_gen.get((kind, name), 0) + 1
+
     def write_overrides(self, name, ov):
         path = self.overrides_path(name)
-        if not ov["splits"] and not ov["extra"]:
-            if path.is_file():
-                path.unlink()
-            return
-        atomic_write(path, json.dumps(ov, ensure_ascii=False, indent=1))
+        try:
+            if not ov["splits"] and not ov["extra"]:
+                if path.is_file():
+                    path.unlink()
+                return
+            atomic_write(path, json.dumps(ov, ensure_ascii=False, indent=1))
+        finally:
+            self.overrides_cache.pop(name, None)
+            self.bump_write("ov", name)
 
     def stem_index(self, name):
         info = self.package_paths(name)
@@ -1225,18 +1240,19 @@ class Viewer:
         return self.edits / "_track_ids" / f"{name}.json"
 
     def ledger(self, name):
+        """Cached by (mtime, size); write_ledger drops the cache on this process's own writes."""
         path = self.ledger_path(name)
-        if not path.is_file():
+        stamp = file_stamp(path)
+        if stamp is None:
             return {}
-        mtime = path.stat().st_mtime_ns
         cached = self.ledger_cache.get(name)
-        if cached and cached[0] == mtime:
+        if cached and cached[0] == stamp:
             return cached[1]
         try:
             frames = read_json(path).get("frames", {})
         except (OSError, json.JSONDecodeError):
             frames = {}
-        self.ledger_cache[name] = (mtime, frames)
+        self.ledger_cache[name] = (stamp, frames)
         return frames
 
     def write_ledger(self, name, updates):
@@ -1256,6 +1272,7 @@ class Viewer:
             elif path.is_file():
                 path.unlink()
             self.ledger_cache.pop(name, None)
+            self.bump_write("ledger", name)
         return before
 
     @staticmethod
