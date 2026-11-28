@@ -9,7 +9,7 @@
 | `run_viewer.py`（約 2500 行） | HTTP 服務器（`ThreadingHTTPServer`，只用標準庫）、標籤讀寫、匯出、軌跡操作、自動標註工作佇列、推論 worker 管理 |
 | `index.html`（約 1770 行） | 整個前端：HTML + CSS + JavaScript 都在同一個檔，沒有建置步驟、沒有外部套件 |
 | `start_mac.command` / `start_windows.bat` | 啟動器（預設資料路徑寫死在裡面） |
-| `bench/` | 換幀效能測試：`bench_paging.py`（伺服器層）、`browser_bench.py` + `harness.html`（headless Chrome 跑真正的頁面），見「換幀效能與快取」 |
+| `bench/` | 換幀效能測試：`bench_paging.py`（伺服器層）、`browser_bench.py` + `harness.html`（headless Chrome 跑真正的頁面）、`test_concurrency.py`（平行冷啟動只建一次 report 的回歸測試），見「換幀效能與快取」 |
 | `README.md` | 使用者說明（功能、快捷鍵、資料儲存位置） |
 
 ## 後端 `run_viewer.py`
@@ -84,7 +84,7 @@ JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，�
 - 後端
   - `track_rows` 依幀快取（`rows_cache`）：沿用的條件是軌跡 sidecar／overrides、packed labels 都沒變，且該幀 web_edits 的 (mtime, size) 沒變。存一幀只重算那一幀。
   - `_report_rows` 把 report 與 rows 一起快取，`gap_candidates` 直接用。
-  - `report_lock` 讓平行請求只建一次。
+  - `report_lock` 讓平行請求只建一次 report。`packed()`／`tracks()` 的填入由 `load_lock`（RLock）保證只做一次（single-flight）。快取鍵用穩定的 `packed_stamp`（packed labels 的 mtime, size），不用 `id()`。之前冷啟動時，8 個平行請求會各讀一次 labels、各建一次 report（9 次，4.8 s），現在是 1 次（0.9 s）。
   - 車頭反轉檢查從 O(n²) 改成 ±7 幀滑動窗。
   - `/api/frames` 的各類別數量依幀快取（`frame_counts`）。
   - `/api/image` 加 `ETag`／`Last-Modified`／`Cache-Control: private, max-age=86400`，並支援 304。
@@ -114,6 +114,7 @@ JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，�
 ```bash
 python3 bench/bench_paging.py --url http://127.0.0.1:8767 --package <包名>     # 伺服器層：每步 frame+image，並像舊前端一樣送 track-gaps
 python3 bench/browser_bench.py --url http://127.0.0.1:8767 --package <包名> [--image-delay 120]   # 瀏覽器層（需要 Chrome）
+python3 bench/test_concurrency.py --root <資料根目錄> --package <包名> [--threads 8]           # 回歸測試：report_builds 與 packed_reads 都必須是 1（唯讀）
 ```
 
 要比對舊版，可以用 `git show <舊 commit>:road_data_viewer/run_viewer.py` 與 `index.html` 另開一個 port 啟動，再對兩個 port 各跑一次。

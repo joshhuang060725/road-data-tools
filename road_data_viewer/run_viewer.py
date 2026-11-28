@@ -933,6 +933,7 @@ class Viewer:
         self.rows_cache = {}
         self.count_cache = {}
         self.report_lock = threading.Lock()  # one rebuild at a time; parallel requests reuse it
+        self.load_lock = threading.RLock()  # single-flight fill of packed_cache / track_cache
         self.keyframe_cache = {}
         self._packages = None
         self.exporter = DatasetExport(self)
@@ -987,9 +988,22 @@ class Viewer:
         cached = self.packed_cache.get(info["name"])
         if cached and cached[0] == mtime:
             return cached[1]
-        frames = read_packed(path)
-        self.packed_cache[info["name"]] = (mtime, frames)
-        return frames
+        with self.load_lock:  # parallel cold requests must share one dict (id() keys stem_index)
+            cached = self.packed_cache.get(info["name"])
+            if cached and cached[0] == mtime:
+                return cached[1]
+            frames = read_packed(path)
+            self.packed_cache[info["name"]] = (mtime, frames)
+            return frames
+
+    def packed_stamp(self, info):
+        """Stable cache key of the packed label file: (mtime_ns, size), None for the legacy layout."""
+        path = self.pose / "labels" / info["split"] / f"{info['name']}.txt"
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size
 
     def original_rows(self, name, filename):
         """Teacher rows of one frame (read-only); None when the frame has no original label."""
@@ -1034,8 +1048,7 @@ class Viewer:
         Cached per frame by its web_edits mtime (one scandir), so reopening a package or
         reloading the frame list no longer re-reads and re-parses every edited frame."""
         name = info["name"]
-        packed = self.packed(info)
-        base = id(packed) if packed is not None else None  # legacy per-frame originals: no reuse
+        base = self.packed_stamp(info)  # None = legacy per-frame originals: no reuse
         stamps = dict(self.edits_signature(info))
         cached = self.count_cache.get(name)
         rows = cached[1] if cached and base is not None and cached[0] == base else {}
@@ -1108,12 +1121,16 @@ class Viewer:
         cached = self.track_cache.get(name)
         if cached and cached[0] == key:
             return cached[1]
-        data = read_json(path)
-        ov = self.track_overrides(name)
-        if ov["splits"] or ov["extra"]:
-            data = self._apply_overrides(name, data, ov)
-        self.track_cache[name] = (key, data)
-        return data
+        with self.load_lock:  # single-flight: _apply_overrides walks the whole package
+            cached = self.track_cache.get(name)
+            if cached and cached[0] == key:
+                return cached[1]
+            data = read_json(path)
+            ov = self.track_overrides(name)
+            if ov["splits"] or ov["extra"]:
+                data = self._apply_overrides(name, data, ov)
+            self.track_cache[name] = (key, data)
+            return data
 
     # ---------- track overrides (viewer-side; the sidecar itself is never rewritten) ----------
     def overrides_path(self, name):
@@ -1683,7 +1700,7 @@ class Viewer:
         frame's web_edits mtime are unchanged. Callers must not mutate the rows."""
         info = self.package_paths(name)
         self.tracks(name)  # refresh track_cache
-        base = (self.track_cache.get(name, (None,))[0], id(self.packed(info)))
+        base = (self.track_cache.get(name, (None,))[0], self.packed_stamp(info))
         stamps = dict(self.edits_signature(info) if stamps is None else stamps)
         with self.report_lock:
             cached = self.rows_cache.get(name)
@@ -1722,7 +1739,7 @@ class Viewer:
             return {"available": False}, []
         info = self.package_paths(name)
         stamps = self.edits_signature(info)
-        key = (self.track_cache[name][0], id(self.packed(info)), stamps)
+        key = (self.track_cache[name][0], self.packed_stamp(info), stamps)
         cached = self.report_cache.get(name)
         if cached and cached[0] == key:
             return cached[1], cached[2]
