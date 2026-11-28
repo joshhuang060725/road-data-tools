@@ -932,12 +932,23 @@ class Viewer:
         self.report_cache = {}
         self.rows_cache = {}
         self.count_cache = {}
-        self.report_lock = threading.Lock()  # one rebuild at a time; parallel requests reuse it
-        self.load_lock = threading.RLock()  # single-flight fill of packed_cache / track_cache
+        self._pkg_locks = {}
+        self._pkg_locks_guard = threading.Lock()
         self.keyframe_cache = {}
         self._packages = None
         self.exporter = DatasetExport(self)
         self.autolabel = AutoLabelJobs(self)
+
+    def pkg_lock(self, name):
+        """Per-package RLock: single-flight fill of packed_cache / track_cache / rows_cache /
+        report_cache, so parallel cold requests for one package build once while different
+        packages load in parallel. Re-entrant (track_rows -> tracks -> packed); no code path
+        holds one package's lock while taking another's."""
+        with self._pkg_locks_guard:
+            lock = self._pkg_locks.get(name)
+            if lock is None:
+                lock = self._pkg_locks[name] = threading.RLock()
+            return lock
 
     # ---------- packages ----------
     def packages(self, refresh=False):
@@ -988,7 +999,7 @@ class Viewer:
         cached = self.packed_cache.get(info["name"])
         if cached and cached[0] == mtime:
             return cached[1]
-        with self.load_lock:  # parallel cold requests must share one dict (id() keys stem_index)
+        with self.pkg_lock(info["name"]):  # parallel cold requests share one dict (id() keys stem_index)
             cached = self.packed_cache.get(info["name"])
             if cached and cached[0] == mtime:
                 return cached[1]
@@ -1121,7 +1132,7 @@ class Viewer:
         cached = self.track_cache.get(name)
         if cached and cached[0] == key:
             return cached[1]
-        with self.load_lock:  # single-flight: _apply_overrides walks the whole package
+        with self.pkg_lock(name):  # single-flight: _apply_overrides walks the whole package
             cached = self.track_cache.get(name)
             if cached and cached[0] == key:
                 return cached[1]
@@ -1702,7 +1713,7 @@ class Viewer:
         self.tracks(name)  # refresh track_cache
         base = (self.track_cache.get(name, (None,))[0], self.packed_stamp(info))
         stamps = dict(self.edits_signature(info) if stamps is None else stamps)
-        with self.report_lock:
+        with self.pkg_lock(name):
             cached = self.rows_cache.get(name)
             rows = cached[1] if cached and cached[0] == base else {}
             out = []
@@ -1744,7 +1755,7 @@ class Viewer:
         if cached and cached[0] == key:
             return cached[1], cached[2]
         rows = self.track_rows(name, stamps)
-        with self.report_lock:  # a parallel request may have built it meanwhile
+        with self.pkg_lock(name):  # a parallel request may have built it meanwhile
             cached = self.report_cache.get(name)
             if cached and cached[0] == key:
                 return cached[1], cached[2]

@@ -84,7 +84,7 @@ JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，�
 - 後端
   - `track_rows` 依幀快取（`rows_cache`）：沿用的條件是軌跡 sidecar／overrides、packed labels 都沒變，且該幀 web_edits 的 (mtime, size) 沒變。存一幀只重算那一幀。
   - `_report_rows` 把 report 與 rows 一起快取，`gap_candidates` 直接用。
-  - `report_lock` 讓平行請求只建一次 report。`packed()`／`tracks()` 的填入由 `load_lock`（RLock）保證只做一次（single-flight）。快取鍵用穩定的 `packed_stamp`（packed labels 的 mtime, size），不用 `id()`。之前冷啟動時，8 個平行請求會各讀一次 labels、各建一次 report（9 次，4.8 s），現在是 1 次（0.9 s）。
+  - 每包一把 RLock（`pkg_lock(name)`）：同一包的平行請求只填一次 `packed()`／`tracks()`、只建一次 rows／report（single-flight），不同包之間互不阻塞。鎖可重入（`track_rows` → `tracks` → `packed`）；任何路徑都不會在持有一包的鎖時再去拿另一包的鎖。快取鍵用穩定的 `packed_stamp`（packed labels 的 mtime, size），不用 `id()`。之前冷啟動時，8 個平行請求會各讀一次 labels、各建一次 report（9 次，4.8 s），現在是 1 次（0.9 s）。
   - 車頭反轉檢查從 O(n²) 改成 ±7 幀滑動窗。
   - `/api/frames` 的各類別數量依幀快取（`frame_counts`）。
   - `/api/image` 加 `ETag`／`Last-Modified`／`Cache-Control: private, max-age=86400`，並支援 304。
@@ -114,7 +114,7 @@ JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，�
 ```bash
 python3 bench/bench_paging.py --url http://127.0.0.1:8767 --package <包名>     # 伺服器層：每步 frame+image，並像舊前端一樣送 track-gaps
 python3 bench/browser_bench.py --url http://127.0.0.1:8767 --package <包名> [--image-delay 120]   # 瀏覽器層（需要 Chrome）
-python3 bench/test_concurrency.py --root <資料根目錄> --package <包名> [--threads 8]           # 回歸測試：report_builds 與 packed_reads 都必須是 1（唯讀）
+python3 bench/test_concurrency.py --root <資料根目錄> --package <包名> [--threads 8]           # 回歸測試：report_builds 與 packed_reads 都必須是 1，兩包冷讀取要平行（唯讀）
 ```
 
 要比對舊版，可以用 `git show <舊 commit>:road_data_viewer/run_viewer.py` 與 `index.html` 另開一個 port 啟動，再對兩個 port 各跑一次。
