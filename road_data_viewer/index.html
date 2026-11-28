@@ -911,7 +911,8 @@ function renderSelBar(){const bar=$('#selBar');
   $('#sbTrkMore')?.addEventListener('change',e=>{const v=e.target.value;e.target.value='';e.target.blur();if(v)trackMore(o,v)});drawLanes()}
 /* ---- track checks: car/truck flicker, heading reversals, gaps (from /api/track-report) ---- */
 S.tc={report:null,show:{flicker:12,reversals:12,gaps:15}};
-async function loadTrackCheck(){const box=$('#trackCheck');if(!S.pkg){box.innerHTML='尚未載入';return}
+let tcTimer;function loadTrackCheckSoon(){clearTimeout(tcTimer);tcTimer=setTimeout(loadTrackCheck,600)}
+async function loadTrackCheck(){clearTimeout(tcTimer);const box=$('#trackCheck');if(!S.pkg){box.innerHTML='尚未載入';return}
   try{const r=await api('/api/track-report?package='+encodeURIComponent(S.pkg.name));S.tc.report=r;renderTrackCheck()}catch(e){box.textContent=e.message}}
 function frameFile(idx){return S.frames[idx]?.file}
 async function jumpTrack(idx,tid){const f=frameFile(idx);if(!f)return;await goFile(f);const i=S.cur?.objects.findIndex(o=>o._tid===tid);if(i>=0){S.multi.clear();S.sel=i;S.selPt=-1;refresh()}}
@@ -932,8 +933,11 @@ function renderTrackCheck(){const r=S.tc.report,box=$('#trackCheck');box.classLi
   $$('#trackCheck [data-rev]').forEach(b=>b.onclick=()=>{const x=rv[+b.dataset.rev];trackRun({tids:[x.tid],op:'reverse',only:x.files,label:`軌跡 T${x.tid} 第 ${x.first+1}${x.last>x.first?'–'+(x.last+1):''} 幀`})});
   $('#tcMajAll')?.addEventListener('click',()=>trackRun({tids:fl.map(t=>t.tid),op:'majority',label:`${fl.length} 條車型不一致的軌跡`}));
   $$('#trackCheck [data-more]').forEach(b=>b.onclick=()=>{S.tc.show[b.dataset.more]+=30;renderTrackCheck()})}
-async function loadGapCands(){if(!S.cur||!S.pkg||!S.settings.gapCands||S.rl.cands.length)return;const file=S.cur.file;
-  try{const r=await api('/api/track-gaps?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(file));if(S.cur?.file!==file||S.rl.cands.length)return;
+/* paging fires these per frame: wait until the user stops on a frame and abort the stale request, so
+   they never hold the browser's 6 connections that the next frame's image/labels need */
+let gapTimer,gapAbort;function loadGapCandsSoon(){clearTimeout(gapTimer);gapAbort?.abort();if(!S.playing)gapTimer=setTimeout(loadGapCands,180)}
+async function loadGapCands(){if(!S.cur||!S.pkg||!S.settings.gapCands||S.rl.cands.length)return;const file=S.cur.file;gapAbort?.abort();const ac=gapAbort=new AbortController();
+  try{const r=await api('/api/track-gaps?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(file),{signal:ac.signal});if(S.cur?.file!==file||S.rl.cands.length)return;
     S.rl.cands=r.candidates.filter(c=>c.class_id!==MOTO||motoOn()).map(c=>{const w=wrapObj(c);w._tid=c.tid;w.src='gap';w.score=null;return w});markDups();renderRelabel();draw()}catch{}}
 $('#gapToggle').checked=S.settings.gapCands!==false;
 $('#gapToggle').onchange=e=>{S.settings.gapCands=e.target.checked;saveSettings();if(e.target.checked)loadGapCands();else if(S.rl.cands.every(c=>c.src==='gap')){S.rl.cands=[];refresh()}};
@@ -1085,25 +1089,31 @@ function applyFilter(noShow){const allowed=shownClasses(),maxSync=+$('#syncLimit
   updateCounter();drawTrack();drawChart();if(noShow===true)return;
   if(!S.filtered.length){S.cur=null;S.img=null;refresh();showCan(null);renderFrameInfo()}else if(keep<0)showAt(S.index,{force:true});else{draw();renderFollow();renderLaneGuide()}}
 function updateCounter(){const x=S.filtered[S.index];$('#counter').textContent=S.filtered.length?`${S.index+1} / ${S.filtered.length}（包內 ${x.i+1}）`:'0 / 0';$('#jump').max=S.filtered.length}
-function loadImage(src){return new Promise((res,rej)=>{const im=new Image();im.onload=()=>res(im);im.onerror=()=>rej(Error('影像載入失敗'));im.src=src})}
+/* frame images: small LRU of decoded <img> (raw frames never change; the server sends ETag/max-age),
+   filled ahead in the paging direction so the next step only swaps a ready bitmap. Always full-res. */
+const IMG={map:new Map(),max:10};
+function imgUrl(pk,file){return '/api/image?package='+encodeURIComponent(pk)+'&file='+encodeURIComponent(file)}
+function loadImage(src){let p=IMG.map.get(src);if(p){IMG.map.delete(src);IMG.map.set(src,p);return p}
+  p=new Promise((res,rej)=>{const im=new Image();im.decoding='async';im.onload=()=>(im.decode?im.decode().catch(()=>{}):Promise.resolve()).then(()=>res(im));im.onerror=()=>{IMG.map.delete(src);rej(Error('影像載入失敗'))};im.src=src});
+  IMG.map.set(src,p);while(IMG.map.size>IMG.max)IMG.map.delete(IMG.map.keys().next().value);return p}
 async function showAt(i,opt={}){if(!S.filtered.length||!S.pkg)return;i=clamp(i,0,S.filtered.length-1);
   if(!opt.force&&i===S.index&&S.cur)return;
   if(!opt.force&&!(await guardDirty()))return;
-  const {f,i:raw}=S.filtered[i],id=++S.req,pk=S.pkg.name,q='package='+encodeURIComponent(pk)+'&file='+encodeURIComponent(f.file);
-  try{const [d,im]=await Promise.all([api('/api/frame?'+q),loadImage('/api/image?'+q)]);if(id!==S.req)return;
+  const {f,i:raw}=S.filtered[i],id=++S.req,pk=S.pkg.name,q='package='+encodeURIComponent(pk)+'&file='+encodeURIComponent(f.file),dir=i<S.index?-1:1;
+  try{const [d,im]=await Promise.all([api('/api/frame?'+q),loadImage(imgUrl(pk,f.file))]);if(id!==S.req)return;
     S.index=i;const sameSize=S.img&&S.img.naturalWidth===im.naturalWidth&&S.img.naturalHeight===im.naturalHeight;S.img=im;
     S.cur={...f,...d,frameIndex:raw,objects:d.objects.map((o,k)=>{const w=wrapObj(o);w._tid=d.track_ids?.[k]??null;return w}),dirty:false};
     S.undo=[];S.redo=[];S.sel=-1;S.selPt=-1;S.hover=-1;S.draw=null;S.drag=null;S.multi.clear();clearRelabel(true);
-    if(!sameSize)fitView();S.ghost=null;renderCamInfo();updateCounter();refresh();showCan(d.can);renderFrameInfo();renderIssues();drawTrack();drawChart();preload(i+1);loadGapCands()}
+    if(!sameSize)fitView();S.ghost=null;renderCamInfo();updateCounter();refresh();showCan(d.can);renderFrameInfo();renderIssues();drawTrack();drawChart();preload(i,dir);loadGapCandsSoon()}
   catch(e){if(id===S.req)toast(e.message,true)}}
-function preload(i){const x=S.filtered[i];if(x&&S.pkg){const im=new Image();im.src='/api/image?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(x.f.file)}}
+function preload(i,dir=1){if(!S.pkg)return;for(const k of [1,2,3,-1]){const x=S.filtered[i+k*dir];if(x)loadImage(imgUrl(S.pkg.name,x.f.file)).catch(()=>{})}}
 function rowOf(file){return S.frames.find(f=>f.file===file)}
 function updateRowFromObjects(file,objs,edited){const r=rowOf(file);if(!r)return;r.objects=objs.length;r.classes=CLS.map(()=>0);objs.forEach(o=>r.classes[o.class_id]++);r.edited=edited}
 
 /* ---------------- save / restore ---------------- */
 async function saveFrame(){const c=S.cur;if(!c)return true;let objs;try{objs=c.objects.map(normalizeObj)}catch(e){toast(e.message,true);return false}
   try{await post('/api/save-frame',{package:S.pkg.name,file:c.file,objects:objs,tids:c.objects.map(o=>o._tid??null)});
-    if(S.cur===c){c.dirty=false;c.is_override=true}updateRowFromObjects(c.file,objs,true);if(S.pkg.status==='new')S.pkg.status='in_progress';drawTrack();refresh();toast('已儲存到 web_edits');loadTrackCheck();return true}
+    if(S.cur===c){c.dirty=false;c.is_override=true}updateRowFromObjects(c.file,objs,true);if(S.pkg.status==='new')S.pkg.status='in_progress';drawTrack();refresh();toast('已儲存到 web_edits');loadTrackCheckSoon();return true}
   catch(e){toast('儲存失敗：'+e.message,true);return false}}
 async function restoreFrame(){const c=S.cur;if(!c?.is_override||!confirm('刪除此影格的網頁修改，恢復原始標籤？'))return;try{await api('/api/save-frame?package='+encodeURIComponent(S.pkg.name)+'&file='+encodeURIComponent(c.file),{method:'DELETE'});if(S.follow.source?.file===c.file)clearFollow();c.dirty=false;await showAt(S.index,{force:true});updateRowFromObjects(c.file,S.cur.objects,false);drawTrack();toast('已恢復原始標籤')}catch(e){toast(e.message,true)}}
 async function propagate(){const c=S.cur;if(!c)return;const src=S.sel>=0?[S.cur.objects[S.sel]]:c.objects;if(!src.length){toast('沒有可傳播的物件');return}
@@ -1156,7 +1166,7 @@ $('#laneBox').addEventListener('toggle',()=>{drawLanes();resizeCanvas()});
 function trackIndex(e){const r=track.getBoundingClientRect(),n=S.filtered.length;return Math.round(clamp((e.clientX-r.left-8)/(r.width-16),0,1)*(n-1))}
 let trackDrag=false,trackPending=null;
 track.addEventListener('pointerdown',e=>{if(!S.filtered.length)return;stop();trackDrag=true;track.setPointerCapture(e.pointerId);showAt(trackIndex(e))});
-track.addEventListener('pointermove',e=>{if(trackDrag){const i=trackIndex(e);if(i!==S.index){clearTimeout(trackPending);trackPending=setTimeout(()=>showAt(i),40)}}});
+track.addEventListener('pointermove',e=>{if(trackDrag){const i=trackIndex(e);if(i!==S.index){clearTimeout(trackPending);trackPending=setTimeout(()=>navTo(i),40)}}});
 track.addEventListener('pointerup',()=>trackDrag=false);
 
 /* ---------------- CAN ---------------- */
@@ -1184,15 +1194,20 @@ function chartIndexAt(e){const n=S.filtered.length;if(!n)return null;const r=cha
 let chartDrag=false;
 chart.addEventListener('pointerdown',e=>{const i=chartIndexAt(e);if(i==null)return;chartDrag=true;stop();chart.setPointerCapture(e.pointerId);showAt(i)});
 chart.addEventListener('pointerup',()=>chartDrag=false);
-chart.addEventListener('pointermove',e=>{const i=chartIndexAt(e);if(i==null)return;if(chartDrag&&i!==S.index)showAt(i);const f=S.filtered[i].f,tip=$('#chartTip');tip.innerHTML=[timeLabel(frameTime(f)),`車速 ${fmt(f.speed_kph,1)} km/h`,`誤差 ${fmt(f.delta_ms,2)} ms`,`偏航 ${fmt(f.yaw_rate,2)} °/s`,`方向盤 ${fmt(f.steering_deg,1)} °`].map(esc).join('<br>');tip.style.display='block';const r=chart.getBoundingClientRect();tip.style.left=Math.min(e.clientX-r.left+12,r.width-160)+'px';tip.style.top='4px'});
+chart.addEventListener('pointermove',e=>{const i=chartIndexAt(e);if(i==null)return;if(chartDrag&&i!==S.index)navTo(i);const f=S.filtered[i].f,tip=$('#chartTip');tip.innerHTML=[timeLabel(frameTime(f)),`車速 ${fmt(f.speed_kph,1)} km/h`,`誤差 ${fmt(f.delta_ms,2)} ms`,`偏航 ${fmt(f.yaw_rate,2)} °/s`,`方向盤 ${fmt(f.steering_deg,1)} °`].map(esc).join('<br>');tip.style.display='block';const r=chart.getBoundingClientRect();tip.style.left=Math.min(e.clientX-r.left+12,r.width-160)+'px';tip.style.top='4px'});
 chart.addEventListener('pointerleave',()=>{if(!chartDrag)$('#chartTip').style.display='none'});
 $('#timelineBox').addEventListener('toggle',()=>{S.settings.timeline=$('#timelineBox').open;saveSettings();drawChart()});
 
 /* ---------------- playback ---------------- */
-function stop(){clearTimeout(S.timer);S.timer=null;S.playing=false;$('#play').textContent='▶'}
+function stop(){const was=S.playing;clearTimeout(S.timer);S.timer=null;S.playing=false;$('#play').textContent='▶';if(was)loadGapCandsSoon()}
 async function advance(){if(!S.playing)return;if(S.index+1>=S.filtered.length){stop();toast('已播放到結尾');return}await showAt(S.index+1);if(S.playing)S.timer=setTimeout(advance,1000/(30*(+$('#speed').value||1)))}
 async function togglePlay(){if(S.playing){stop();return}if(!S.filtered.length)return;if(!(await guardDirty()))return;if(S.index>=S.filtered.length-1)await showAt(0);S.playing=true;$('#play').textContent='❚❚';advance()}
-async function step(d){stop();const i=S.index+d;if(i<0||i>=S.filtered.length){toast(d>0?'已是最後一幀':'已是第一幀');return}await showAt(i)}
+/* held arrow keys / scrub drags: latest target wins. While one frame loads, newer requests only move the
+   target (a new showAt would discard the one in flight, so nothing showed until the key was released);
+   when it lands the loop jumps straight to the newest target. */
+async function navTo(i){S.navTo=i;if(S.navBusy)return;S.navBusy=true;
+  try{while(S.navTo!=null&&S.navTo!==S.index){const t=S.navTo;await showAt(t);if(S.index!==t)break}}finally{S.navBusy=false;S.navTo=null}}
+async function step(d){stop();const i=(S.navBusy&&S.navTo!=null?S.navTo:S.index)+d;if(i<0||i>=S.filtered.length){toast(d>0?'已是最後一幀':'已是第一幀');return}await navTo(i)}
 function movePackage(delta){const i=S.packages.findIndex(p=>p.name===S.pkg?.name),n=clamp(i+delta,0,S.packages.length-1);if(n!==i)openPackage(S.packages[n].name)}
 
 /* ---------------- tasks view ---------------- */

@@ -930,6 +930,9 @@ class Viewer:
         self.pitch_cache = {}
         self.packed_cache = {}
         self.report_cache = {}
+        self.rows_cache = {}
+        self.count_cache = {}
+        self.report_lock = threading.Lock()  # one rebuild at a time; parallel requests reuse it
         self.keyframe_cache = {}
         self._packages = None
         self.exporter = DatasetExport(self)
@@ -1025,6 +1028,31 @@ class Viewer:
         if frames is not None:  # only frames the build accepted, in label (time) order
             return [folder / name for name in sorted(frames)]
         return [p for p in sorted(folder.glob("*.jpg")) if not p.name.startswith("._")]
+
+    def frame_counts(self, info):
+        """[(objects, per-class counts, edited)] per image in images() order, for /api/frames.
+        Cached per frame by its web_edits mtime (one scandir), so reopening a package or
+        reloading the frame list no longer re-reads and re-parses every edited frame."""
+        name = info["name"]
+        packed = self.packed(info)
+        base = id(packed) if packed is not None else None  # legacy per-frame originals: no reuse
+        stamps = dict(self.edits_signature(info))
+        cached = self.count_cache.get(name)
+        rows = cached[1] if cached and base is not None and cached[0] == base else {}
+        out = []
+        for image in self.images(info):
+            stamp = stamps.get(image.stem + ".txt")
+            hit = rows.get(image.stem)
+            if hit is None or hit[0] != stamp:
+                objs, edited = self.current_objects(name, image.name)
+                counts = [0] * N_CLASSES
+                for obj in objs:
+                    if 0 <= obj["class_id"] < N_CLASSES:
+                        counts[obj["class_id"]] += 1
+                hit = rows[image.stem] = (stamp, (len(objs), tuple(counts), edited))
+            out.append(hit[1])
+        self.count_cache[name] = (base, rows)
+        return out
 
     def edited_count(self, info):
         folder = self.edit_dir(info)
@@ -1646,35 +1674,68 @@ class Viewer:
             self.update_job(name, {"status": "in_progress"})
         return {"saved": True, "is_override": True, "objects": len(objects)}
 
-    def track_rows(self, name):
+    def track_rows(self, name, stamps=None):
         """[(stem, [current objects], [track id per object])] in time order. web_edits are
-        applied (ids matched back by box), so fixes made in the viewer drop out of the report."""
+        applied (ids matched back by box), so fixes made in the viewer drop out of the report.
+        Cached per frame: after one save only that frame is re-read and re-matched (a full
+        rebuild of an edited 1800-frame package takes ~0.5-0.9 s and ran on every frame step).
+        A frame row is reused while the track sidecar/overrides, the packed labels and that
+        frame's web_edits mtime are unchanged. Callers must not mutate the rows."""
         info = self.package_paths(name)
-        out = []
-        for img in self.images(info):
-            objects, edited = self.current_objects(name, img.name)
-            ids = self.frame_track_ids(name, img.name, objects, edited) or [None] * len(objects)
-            out.append((img.stem, objects, ids))
+        self.tracks(name)  # refresh track_cache
+        base = (self.track_cache.get(name, (None,))[0], id(self.packed(info)))
+        stamps = dict(self.edits_signature(info) if stamps is None else stamps)
+        with self.report_lock:
+            cached = self.rows_cache.get(name)
+            rows = cached[1] if cached and cached[0] == base else {}
+            out = []
+            for img in self.images(info):
+                stamp = stamps.get(img.stem + ".txt")
+                hit = rows.get(img.stem)
+                if hit is None or hit[0] != stamp:
+                    objects, edited = self.current_objects(name, img.name)
+                    ids = self.frame_track_ids(name, img.name, objects, edited) or [None] * len(objects)
+                    hit = rows[img.stem] = (stamp, (img.stem, objects, ids))
+                out.append(hit[1])
+            self.rows_cache[name] = (base, rows)
         return out
 
     def edits_signature(self, info):
         folder = self.edit_dir(info)
         if not folder.is_dir():
             return ()
-        return tuple(sorted((e.name, e.stat().st_mtime_ns) for e in os.scandir(folder) if e.name.endswith(".txt")))
+        # (name, (mtime, size)): size too, since exFAT mtimes are coarse (10 ms) and the per-frame
+        # caches (track_rows, frame_counts) trust this stamp.
+        return tuple(sorted((e.name, (st.st_mtime_ns, st.st_size)) for e in os.scandir(folder)
+                            if e.name.endswith(".txt") for st in (e.stat(),)))
 
     def track_report(self, name):
         """Per-package checks built on track IDs: class flicker (car<->truck), heading
         reversals inside a track, and short gaps (missed detections) worth filling."""
+        return self._report_rows(name)[0]
+
+    def _report_rows(self, name):
+        """(report, track_rows) for the current labels; cached until tracks, overrides, packed
+        labels or any web_edits file of the package change."""
         data = self.tracks(name)
         if not data:
-            return {"available": False}
+            return {"available": False}, []
         info = self.package_paths(name)
-        key = (self.track_cache[name][0], id(self.packed(info)), self.edits_signature(info))
+        stamps = self.edits_signature(info)
+        key = (self.track_cache[name][0], id(self.packed(info)), stamps)
         cached = self.report_cache.get(name)
         if cached and cached[0] == key:
-            return cached[1]
-        rows = self.track_rows(name)
+            return cached[1], cached[2]
+        rows = self.track_rows(name, stamps)
+        with self.report_lock:  # a parallel request may have built it meanwhile
+            cached = self.report_cache.get(name)
+            if cached and cached[0] == key:
+                return cached[1], cached[2]
+            report = self._build_report(rows)
+            self.report_cache[name] = (key, report, rows)
+        return report, rows
+
+    def _build_report(self, rows):
         seen, heads, classes = {}, {}, {}
         for idx, (stem, objects, ids) in enumerate(rows):
             for obj, tid in zip(objects, ids):
@@ -1696,8 +1757,17 @@ class Viewer:
         reversals = []
         for tid, samples in heads.items():
             flagged = []
+            lo = 0  # samples are in frame order: slide a +-7 frame window instead of rescanning all
             for k, (idx, (vx, vy)) in enumerate(samples):
-                near = [v for j, (i2, v) in enumerate(samples) if j != k and abs(i2 - idx) <= 7]
+                while samples[lo][0] < idx - 7:
+                    lo += 1
+                near = []
+                for j in range(lo, len(samples)):
+                    i2, v = samples[j]
+                    if i2 > idx + 7:
+                        break
+                    if j != k:
+                        near.append(v)
                 if len(near) < 3:
                     continue
                 mx, my = sum(v[0] for v in near) / len(near), sum(v[1] for v in near) / len(near)
@@ -1737,17 +1807,14 @@ class Viewer:
                                  "frames": open_frames,
                                  "cls": int(max(classes[tid], key=classes[tid].get))})
         gaps.sort(key=lambda g: g["after"])
-        report = {"available": True, "flicker": flicker, "reversals": reversals, "gaps": gaps,
-                  "gap_frames": sum(g["missing"] for g in gaps)}
-        self.report_cache[name] = (key, report)
-        return report
+        return {"available": True, "flicker": flicker, "reversals": reversals, "gaps": gaps,
+                "gap_frames": sum(g["missing"] for g in gaps)}
 
     def gap_candidates(self, name, filename):
         """Interpolated boxes for tracks missing in this frame between two nearby sightings."""
-        report = self.track_report(name)
+        report, rows = self._report_rows(name)
         if not report.get("available"):
             return []
-        rows = self.track_rows(name)
         stems = [r[0] for r in rows]
         stem = Path(filename).stem
         if stem not in stems:
@@ -2239,15 +2306,10 @@ def make_handler(viewer: Viewer):
                         if not issue.get("resolved"):
                             issues[issue["file"]] = issues.get(issue["file"], 0) + 1
                     result = []
-                    for image in viewer.images(info):
-                        objs, edited = viewer.current_objects(name, image.name)
-                        counts = [0] * N_CLASSES
-                        for obj in objs:
-                            if 0 <= obj["class_id"] < N_CLASSES:
-                                counts[obj["class_id"]] += 1
+                    for image, (n_objs, counts, edited) in zip(viewer.images(info), viewer.frame_counts(info)):
                         c = can.get(image.name, {})
                         state = c.get("vehicle_state", {})
-                        result.append({"file": image.name, "objects": len(objs), "classes": counts,
+                        result.append({"file": image.name, "objects": n_objs, "classes": list(counts),
                                        "edited": edited, "key": keys.get(image.name, ""),
                                        "review": review["frames"].get(image.name, {}).get("status", ""),
                                        "issues": issues.get(image.name, 0),
@@ -2286,11 +2348,24 @@ def make_handler(viewer: Viewer):
                     image = viewer.image_dir(info) / filename
                     if not image.is_file():
                         return self.send_json({"error": "Image not found"}, 404)
-                    self.send_response(200)
+                    # Raw frames never change in place: let the browser keep them (prefetch in
+                    # index.html relies on this) and answer revalidation with 304.
+                    st = image.stat()
+                    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                    headers = {"ETag": etag, "Cache-Control": "private, max-age=86400",
+                               "Last-Modified": self.date_time_string(int(st.st_mtime))}
+                    if etag in self.headers.get("If-None-Match", ""):
+                        self.send_response(304)
+                        for key, value in headers.items():
+                            self.send_header(key, value)
+                        self.end_headers()
+                        return
                     body = image.read_bytes()
+                    self.send_response(200)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "max-age=3600")
+                    for key, value in headers.items():
+                        self.send_header(key, value)
                     self.end_headers()
                     self.wfile.write(body)
                     return

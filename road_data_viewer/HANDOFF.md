@@ -6,9 +6,10 @@
 
 | 檔案 | 內容 |
 |---|---|
-| `run_viewer.py`（約 2100 行） | HTTP 服務器（`ThreadingHTTPServer`，只用標準庫）、標籤讀寫、匯出、軌跡操作、自動標註工作佇列、推論 worker 管理 |
-| `index.html`（約 1400 行） | 整個前端：HTML + CSS + JavaScript 都在同一個檔，沒有建置步驟、沒有外部套件 |
+| `run_viewer.py`（約 2500 行） | HTTP 服務器（`ThreadingHTTPServer`，只用標準庫）、標籤讀寫、匯出、軌跡操作、自動標註工作佇列、推論 worker 管理 |
+| `index.html`（約 1770 行） | 整個前端：HTML + CSS + JavaScript 都在同一個檔，沒有建置步驟、沒有外部套件 |
 | `start_mac.command` / `start_windows.bat` | 啟動器（預設資料路徑寫死在裡面） |
+| `bench/` | 換幀效能測試：`bench_paging.py`（伺服器層）、`browser_bench.py` + `harness.html`（headless Chrome 跑真正的頁面），見「換幀效能與快取」 |
 | `README.md` | 使用者說明（功能、快捷鍵、資料儲存位置） |
 
 ## 後端 `run_viewer.py`
@@ -75,6 +76,48 @@ JavaScript 以 `/* ---------------- 區段名稱 ---------------- */` 分段，�
 - 編輯物件前先 `pushUndo()`，改完呼叫 `markDirty()` 或 `refresh()`。
 - 機車（類別 5）的顯示都經過 `shownClasses()` / `visCls()` 過濾。
 
+## 換幀效能與快取（2026-11-28）
+
+換幀慢的原因（實測，dataset1116 已修改 1795/1800 幀的包）：伺服器讀影像只要 1–3 ms、`/api/frame` 約 1 ms，都不是瓶頸。真正的問題是每次換幀，前端都會送 `/api/track-gaps`（漏標候選，預設開啟）。伺服器每次都從頭重建整包的 `track_rows`（讀＋解析 1800 幀，並用 IoU 對回軌跡 ID），約 0.6–0.9 s 的純 Python CPU。連續換幀時這些請求會堆積（實測中位數 18 s），佔滿瀏覽器對同一主機的 6 條連線，下一幀的影像和標籤只能排隊。存檔後的 `loadTrackCheck` 也會整包重算一次（約 0.8 s）。
+
+改法：
+- 後端
+  - `track_rows` 依幀快取（`rows_cache`）：沿用的條件是軌跡 sidecar／overrides、packed labels 都沒變，且該幀 web_edits 的 (mtime, size) 沒變。存一幀只重算那一幀。
+  - `_report_rows` 把 report 與 rows 一起快取，`gap_candidates` 直接用。
+  - `report_lock` 讓平行請求只建一次。
+  - 車頭反轉檢查從 O(n²) 改成 ±7 幀滑動窗。
+  - `/api/frames` 的各類別數量依幀快取（`frame_counts`）。
+  - `/api/image` 加 `ETag`／`Last-Modified`／`Cache-Control: private, max-age=86400`，並支援 304。
+  - 輸出與舊版逐欄位相同：已比對 4 個包的 track-report、track-gaps，以及存檔後的 frames／frame／report／gaps。
+- 前端
+  - `loadImage` 改成 10 張已解碼 `<img>` 的 LRU（`IMG`，`decode()` 在主執行緒外解碼）。`preload(i, dir)` 依換幀方向預取後 3 幀＋前 1 幀。一律是原尺寸影像，所以放大與精細點位不受影響。
+  - `navTo`：按住方向鍵或拖曳進度條／時間軸時，只保留最新的目標（latest-wins）。載入中的請求不會再被下一次按鍵作廢，載完直接跳到最新目標。
+  - `loadGapCandsSoon`：停在一幀 180 ms 後才查漏標候選，並 abort 過時的請求；播放中不查，停止播放時補查。
+  - 存檔後的軌跡檢查延後 600 ms（`loadTrackCheckSoon`）。
+
+沒有做「縮圖／降解析度預覽快取」：影像 I/O 與解碼加起來只佔一次換幀的數 ms（見下表）。另外 JPEG 縮放要第三方套件（PIL），會破壞「服務器只用標準庫」的原則。
+
+實測（headless Chrome 跑真正的 `index.html`，`bench/browser_bench.py`，包 `20261116_1430…`，Apple Silicon，資料在 T7 exFAT）：
+
+| 情境 | 舊版 | 新版 |
+|---|---|---|
+| 按一下下一幀到顯示（中位數／p90／最大） | 234–294 / 1190–1419 / 1522–3616 ms | 6.5 / 9 / 10–19 ms |
+| 按住方向鍵 2 s（30 Hz）前進幀數 | 4–5 幀（約 2 幀/s） | 60 幀（28.6 幀/s，每幀都畫出） |
+| 同上，模擬慢碟（每張影像 +120 ms） | 112–148 / 857–1067 ms；按住 1–2 幀/s | 6.5 / 8 ms；按住前進 28 幀/s，畫出 24 幀 |
+| 伺服器層，每 120 ms 換一幀（`bench_paging.py`） | frame+image p90 112 ms；track-gaps 中位數 20 s（堆積） | p90 6 ms；track-gaps 6 ms |
+| `/api/track-gaps`（單次） | 580–665 ms | 3–8 ms |
+| 存檔後 `/api/track-report` | 800 ms | 33 ms |
+| 重新開包 `/api/frames`（已快取） | 150–160 ms | 15–20 ms |
+
+重現方式（在測試根目錄上跑，見下方「安全測試」）：
+
+```bash
+python3 bench/bench_paging.py --url http://127.0.0.1:8767 --package <包名>     # 伺服器層：每步 frame+image，並像舊前端一樣送 track-gaps
+python3 bench/browser_bench.py --url http://127.0.0.1:8767 --package <包名> [--image-delay 120]   # 瀏覽器層（需要 Chrome）
+```
+
+要比對舊版，可以用 `git show <舊 commit>:road_data_viewer/run_viewer.py` 與 `index.html` 另開一個 port 啟動，再對兩個 port 各跑一次。
+
 ## 修改後如何生效
 
 - 只改 `index.html`：重新整理網頁即可（每次請求都從磁碟讀，`Cache-Control: no-store`）。
@@ -103,3 +146,5 @@ python3 run_viewer.py --root /tmp/rds_test --port 8767 --no-relabel
 - `frames` API 的 `classes` 是**各類別的數量陣列**（索引＝類別），不是物件類別清單。
 - 軌跡 ID 不寫在標籤裡：原始列用 `tracks/` 的順序對應；web_edits 改過的幀依框位置（IoU ≥ 0.5）對回原始列，手動新增的框靠 `_track_overrides` 的 `extra`。
 - 車道線點一律夾在影像內（0–1）；其他類別的點可到 −0.5..1.5。
+- 依幀快取（`rows_cache`、`count_cache`）以 `edits_signature` 的 (mtime, size) 判斷 web_edits 有沒有變。所有寫入都要經過 `atomic_write`；不要在服務器執行中用外部工具改 web_edits 後，又讓 mtime 與大小都不變。`track_rows` 回傳的物件是共用的快取，呼叫端不可修改（要改請先複製）。
+- 原始影像視為不會變（瀏覽器快取 1 天，ETag 依 mtime 與大小）。如果重新產生了同名影像，重新整理頁面即可（ETag 會變）。

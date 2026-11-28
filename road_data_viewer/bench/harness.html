@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8"><title>bench</title>
+<!-- Served by browser_bench.py on the same origin as the viewer; drives the real index.html in an iframe:
+     A) press next, wait until shown, look 400 ms (x25); B) hold the key at 30 Hz for 2 s. -->
+<iframe id="f" src="/" style="width:1600px;height:900px"></iframe>
+<script>
+const P = new URLSearchParams(location.search), PKG = P.get('pkg'), START = +P.get('start') || 600;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const med = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] };
+const p90 = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length * .9)] };
+async function run() {
+  const w = document.getElementById('f').contentWindow, ev = s => w.eval(s);
+  while (!(ev('typeof S!=="undefined"&&S.meta&&S.packages.length'))) await sleep(100);
+  await ev(`(async()=>{await openPackage(${JSON.stringify(PKG)});})()`);
+  while (!ev('S.img&&S.cur')) await sleep(50);
+  await ev(`showAt(${START},{force:true})`); await sleep(1500);
+  const out = { pkg: PKG };
+  // A: press, wait until shown, look 400 ms, repeat
+  const a = [];
+  for (let k = 0; k < 25; k++) {
+    const t = performance.now(); await ev('step(1)'); a.push(performance.now() - t); await sleep(400);
+  }
+  out.step_look = { median: med(a), p90: p90(a), max: Math.max(...a) };
+  await sleep(1500);
+  // B: hold the key (30 Hz repeat) for 2 s, count frames shown and time to settle after release
+  const i0 = ev('S.index'); let shown = 0, last = ev('S.cur.file');
+  const watch = setInterval(() => { const f = ev('S.cur?.file'); if (f !== last) { shown++; last = f } }, 5);
+  const t0 = performance.now();
+  for (let k = 0; k < 60; k++) { ev('step(1)'); await sleep(33) }
+  const tRel = performance.now();
+  await sleep(1000);  // let the last load land
+  clearInterval(watch);
+  const adv = ev('S.index') - i0;
+  out.hold = { frames_advanced: adv, frames_drawn: shown, hold_ms: tRel - t0, advanced_per_s: adv / ((tRel - t0) / 1000), drawn_per_s: shown / ((tRel - t0) / 1000) };
+  // C: after holding, one more press: how long until shown (connections may still be busy)
+  const t = performance.now(); await ev('step(1)'); out.next_step_after_hold_ms = performance.now() - t;
+  // D: functional check: gap candidates (debounced after paging) still appear on a frame with a gap
+  const rep = await (await fetch('/api/track-report?package=' + encodeURIComponent(PKG))).json();
+  const g = (rep.gaps || [])[0];
+  if (g) {
+    const gf = ev(`S.frames[${g.frames[0]}].file`);
+    const want = (await (await fetch('/api/track-gaps?package=' + encodeURIComponent(PKG) + '&file=' + encodeURIComponent(gf))).json()).candidates.length;
+    await ev(`goFile(${JSON.stringify(gf)})`); await sleep(1500);
+    out.gap_check = { file: gf, server_candidates: want, shown_candidates: ev(`S.rl.cands.filter(c=>c.src==='gap').length`) };
+  }
+  await sleep(200);
+  await fetch('/__result', { method: 'POST', body: JSON.stringify(out) });
+  document.title = 'done';
+}
+run().catch(e => fetch('/__result', { method: 'POST', body: JSON.stringify({ error: String(e) }) }));
+</script>
