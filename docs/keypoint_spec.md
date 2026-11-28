@@ -67,13 +67,14 @@ flip_idx: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]   # 保留，避免
 
 依據：Ultralytics 的 pose 損失以 `v != 0` 決定是否計算位置損失，v=1 與 v=2 完全相同；它自己只把「嚴格超出影像」的點設為 0，剛好在邊界上的點會被當成真實位置訓練。
 
-注意：`output_row` 在 `road_data_viewer/run_viewer.py` 與 `road_data_pipeline/label_store.py` 各有一份，要一起改。
+注意：`output_row` 只有 `road_data_pipeline/label_store.py` 一份，viewer 直接匯入共用（見 §5）。
 
 ## 5. 已實作的匯出流程（2026-11-28）
 
 1. `label_store.export_training_row` 是共用的只用標準庫重排實作；viewer 直接匯入，避免兩端輸出分歧。
 2. 「匯出訓練資料集」、單包 YOLO 與 COCO 預設為此物件模型 12 槽；UI 可選 `legacy` 保留舊 17 槽輸出。
 3. `output_row` 在兩端共用，影像外點夾回邊界後一律設 `v=0`。
+4. `legacy`（17 槽）也經過 `output_row`：影像外的可見點會夾回邊界並設 `v=0`。這與舊版 viewer 匯出相同，但與舊版 pipeline `export_yolo`（直接輸出原列）不同；舊版 pipeline 的行為違反「影像外點不可計算位置損失」，視為已修正的錯誤，不保留。
 4. 車道線模型尚未由此物件匯出建立；其 15 槽／`fliplr: 0` 規格維持本節 §3，路標也不匯出。
 
 ## 6. 尚未確認
