@@ -1,6 +1,6 @@
 """Render camera view (with projected road grid) next to a bird's-eye view of world objects.
 
-    python preview_world.py <pose_dataset> <package> [--frames N] [--out DIR]
+    python tools/preview_world.py <pose_dataset> <package> [--frames N] [--out DIR]
 """
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # road_data_pipeline/
 
 import camera_model
 import label_store

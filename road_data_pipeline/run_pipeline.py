@@ -49,6 +49,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 os.environ.setdefault("ROAD_MODEL_DIR", str(HERE / "models"))
 os.environ.setdefault("ROAD_POSE_PROJECT", str(HERE / "pose_project"))
+os.environ["ROAD_FRAME_PROGRESS"] = "1"  # build workers report frames inside a package (@@progress)
 
 STAGES = ("audit", "links", "build", "heading", "check", "tracks", "keyframes", "world")
 LOCK_NAME = ".pipeline_lock.json"
@@ -90,8 +91,49 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+class _Guard:
+    """Exclusive OS lock on pose/.pipeline_lock.guard while the JSON lock is checked and taken.
+    Without it two runners that both find a stale lock could each delete the other's fresh
+    lock and run the same packages twice. The OS drops the lock if the process dies."""
+
+    def __init__(self, path: Path):
+        self.stream = open(path, "a+")
+
+    def __enter__(self):
+        if os.name == "nt":
+            import msvcrt
+            self.stream.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(self.stream.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:  # LK_LOCK gives up after ~10 s; keep waiting
+                    continue
+        else:
+            import fcntl
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.stream.seek(0)
+                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.stream.close()
+
+
 def acquire_lock(pose: Path, stages, packages, force=False) -> Path:
     pose.mkdir(parents=True, exist_ok=True)
+    with _Guard(pose / (LOCK_NAME[:-len(".json")] + ".guard")):
+        return _acquire_lock(pose, stages, packages, force)
+
+
+def _acquire_lock(pose: Path, stages, packages, force=False) -> Path:
     lock = pose / LOCK_NAME
     if lock.exists():
         try:

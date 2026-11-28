@@ -5,8 +5,8 @@ row overlaps it (IoU >= .3). Existing rows are never changed. Every appended lin
 is recorded in person_reports/<package>.json, so --revert removes exactly those.
 web_edits/ (viewer overrides) is never touched. Resumable per package.
 
-    python add_missing_persons.py <pose_dataset> [--device mps] [--packages ...] [--limit-frames N]
-    python add_missing_persons.py <pose_dataset> --revert
+    python legacy/add_missing_persons.py <pose_dataset> [--device mps] [--packages ...] [--limit-frames N]
+    python legacy/add_missing_persons.py <pose_dataset> --revert
 """
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ from pathlib import Path
 import sys
 import time
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent.parent  # road_data_pipeline/ (this file lives in legacy/)
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(Path(os.environ.get("ROAD_POSE_PROJECT", str(HERE / "pose_project"))) / "src"))
 
 import cv2
